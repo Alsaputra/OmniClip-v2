@@ -1,0 +1,36 @@
+# Ganti "omniclip.example.com" dengan domain Anda (atau pakai nama sslip.io,
+# misalnya omniclip.203.0.113.10.sslip.io, kalau belum punya domain).
+# Caddy mengambil sertifikat Let's Encrypt otomatis.
+
+omniclip.example.com {
+	encode zstd gzip
+
+	handle /health {
+		reverse_proxy 127.0.0.1:9120
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:9120
+	}
+
+	handle {
+		respond "OmniClip API" 200
+	}
+}
+
+# Opsional: editor n8n. Hapus blok ini kalau tidak memakai n8n.
+n8n.example.com {
+	encode zstd gzip
+
+	# The forward bridge calls n8n over loopback, so the webhook paths never need
+	# to be reachable from the internet. Closing them stops strangers from
+	# triggering renders or Telegram messages through the public hostname.
+	@webhooks path /webhook/* /webhook-test/* /webhook-waiting/*
+	handle @webhooks {
+		respond "Not found" 404
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:5678
+	}
+}
