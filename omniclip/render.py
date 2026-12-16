@@ -26,8 +26,15 @@ def build_filter_complex(content_type: str, ass_path: str | None, aspect_ratio: 
     if aspect_ratio == "9:16":
         kind = (content_type or "podcast").lower()
         if kind == "gaming":
+            # Gameplay on top shows the full frame, never cropped: the streamer's
+            # own facecam inside the game stays visible, so there are two
+            # facecams (one in the gameplay panel, one in the panel below).
+            # Blurred fill covers the letterbox around the fitted gameplay.
             base = (
-                "[0:v]scale=-2:1120,crop=1080:1120:(iw-1080)*0.38:0[top];"
+                "[0:v]scale=1080:1120:force_original_aspect_ratio=increase,"
+                "crop=1080:1120,boxblur=40:2,eq=brightness=-0.12[topbg];"
+                "[0:v]scale=1080:1120:force_original_aspect_ratio=decrease[topfg];"
+                "[topbg][topfg]overlay=(W-w)/2:(H-h)/2[top];"
                 "[0:v]crop=iw*0.24:ih*0.34:iw*0.76:ih*0.66,scale=1080:800:"
                 f"force_original_aspect_ratio=increase,crop=1080:800[bot];[top][bot]vstack=inputs=2,setsar=1{out_label}"
             )

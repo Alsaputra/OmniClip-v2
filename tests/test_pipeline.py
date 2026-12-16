@@ -56,6 +56,10 @@ def test_filter_complex_variants() -> None:
     assert "boxblur" in podcast and podcast.endswith("[v]")
     gaming = build_filter_complex("gaming", None, "9:16")
     assert "vstack" in gaming
+    # Gameplay top panel is fitted whole (contain) over blur, not cropped.
+    assert "scale=1080:1120:force_original_aspect_ratio=decrease[topfg]" in gaming
+    assert "crop=iw*0.24:ih*0.34:iw*0.76:ih*0.66" in gaming
+    assert "(iw-1080)*0.38" not in gaming
     square = build_filter_complex("podcast", None, "1:1")
     assert "crop=1080:1080" in square
     wide = build_filter_complex("podcast", None, "16:9")
