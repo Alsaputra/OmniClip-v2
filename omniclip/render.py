@@ -260,7 +260,20 @@ def compress_to_fit(input_path: Path, max_bytes: int, duration: float) -> Path |
         if output.stat().st_size <= max_bytes:
             break
 
-    return output if output.is_file() and output.stat().st_size > 0 else None
+    if not output.is_file() or output.stat().st_size == 0:
+        return None
+    size = output.stat().st_size
+    if size > max_bytes:
+        # Every pass still overshot, so this file cannot be uploaded. Hand back
+        # None instead of a too-large clip: sending it would fail anyway and
+        # hide the reason.
+        log.warning(
+            "compression left %d bytes, still above the %d byte limit; giving up",
+            size, max_bytes,
+        )
+        output.unlink(missing_ok=True)
+        return None
+    return output
 
 
 FORMATS = ["bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
@@ -565,6 +578,17 @@ def render_clip(job_id: int, chat_id: str | None = None) -> dict[str, Any] | Non
         caption = build_caption(job, snapped["start_time"], snapped["end_time"], rendered_duration, clip_start)
         file_size = output_path.stat().st_size
         max_bytes = settings.telegram.max_upload_bytes
+        # Log every delivery decision. Without it a clip that never left the box
+        # (too large, rejected by Telegram, missing chat id) leaves no trace.
+        log.info(
+            "job %s rendered %.1fMB (limit %.1fMB)",
+            job_id, file_size / (1024 * 1024), max_bytes / (1024 * 1024),
+        )
+        if file_size > max_bytes:
+            log.warning(
+                "job %s is %.1fMB, above Telegram's %.1fMB limit; compressing first",
+                job_id, file_size / (1024 * 1024), max_bytes / (1024 * 1024),
+            )
         delivered = file_size <= max_bytes and telegram.send_video(output_path, caption, chat_id)
 
         drive_url = None
@@ -582,14 +606,22 @@ def render_clip(job_id: int, chat_id: str | None = None) -> dict[str, Any] | Non
         if not delivered and file_size > max_bytes:
             compressed = compress_to_fit(output_path, max_bytes, rendered_duration)
             if compressed:
+                log.info(
+                    "job %s compressed to %.1fMB",
+                    job_id, compressed.stat().st_size / (1024 * 1024),
+                )
                 delivered = telegram.send_video(compressed, caption, chat_id)
+                log.info("job %s delivery after compression: %s", job_id, delivered)
                 compressed.unlink(missing_ok=True)
+            else:
+                log.error("job %s compression failed; nothing was sent", job_id)
 
         if not delivered:
             telegram.send_message(
                 f"⚠️ [RENDER SELESAI TAPI BELUM TERKIRIM]\n\nUkuran file: {file_size / (1024 * 1024):.1f} MB\n\n{caption}",
                 chat_id=chat_id,
             )
+        log.info("job %s delivery: %s", job_id, delivered)
 
         return {"job_id": job_id, "clip_path": str(output_path), "delivered": delivered, "drive_url": drive_url}
     except Exception as exc:  # noqa: BLE001 - surface every render failure to Telegram
