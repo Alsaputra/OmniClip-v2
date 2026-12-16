@@ -374,6 +374,28 @@ def is_hallucinated_transcription(words: list[dict[str, Any]]) -> bool:
     return repeated >= 4 and unique <= 3
 
 
+def is_sparse_transcription(words: list[dict[str, Any]], duration_ms: int) -> bool:
+    """Detect a partial transcription: a few lines spread over a silent audio track.
+
+    Whisper keeps quiet about the parts it fails to hear instead of flagging
+    them, so a noisy clip came back as 65 words with 28-second holes while
+    people were talking the whole time. Every caption then sat at the wrong
+    second. Coverage is measured against the clip length, not the span between
+    the first and last word, because a looped phrase at 0s and 170s otherwise
+    reports full coverage over empty audio.
+    """
+    if not words or duration_ms <= 0:
+        return False
+    covered = sum(max(0, int(w["end_ms"]) - int(w["start_ms"])) for w in words)
+    if covered / duration_ms < 0.45:
+        return True
+    holes = [int(words[0]["start_ms"])]
+    for earlier, later in zip(words, words[1:]):
+        holes.append(max(0, int(later["start_ms"]) - int(earlier["end_ms"])))
+    holes.append(max(0, duration_ms - int(words[-1]["end_ms"])))
+    return max(holes) > 12000
+
+
 CJK_PATTERN = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
 ID_STOPWORDS = {"yang", "dan", "itu", "aku", "saya", "kamu", "tidak", "untuk", "dengan", "ini", "apa", "bisa"}
 EN_STOPWORDS = {"the", "and", "you", "that", "this", "what", "with", "have", "not", "for", "are", "was"}
@@ -1058,8 +1080,16 @@ def generate_ass_from_cut_audio(
     def transcribe(language: str | None) -> dict[str, Any]:
         return transcribe_with_groq(audio_path, settings.groq_api_key, language)
 
+    clip_duration_ms = int(duration_sec * 1000) if duration_sec else max(0, clip_end_ms - clip_start_ms)
+
     def usable(result: dict[str, Any]) -> bool:
-        return bool(result["words"]) and not is_hallucinated_transcription(result["words"])
+        words = result["words"]
+        if not words or is_hallucinated_transcription(words):
+            return False
+        # A clip whose speech is mostly missing from the transcription would
+        # show captions at the wrong seconds; treat that as a failed attempt
+        # so the real transcript can take over.
+        return not is_sparse_transcription(words, clip_duration_ms)
 
     def quality(result: dict[str, Any]) -> float:
         words = result["words"]
@@ -1079,10 +1109,11 @@ def generate_ass_from_cut_audio(
         # translated later. Sending the subtitle language here made Whisper
         # translate, and translated prose cannot carry word timings.
         result = transcribe(requested_language)
-        # Left on auto-detect, Whisper sometimes loops one phrase and invents
-        # timings that drift from the audio. When that is caught, the clip's own
-        # caption language is a safe second guess before giving up. Silence is
-        # not a wrong guess, so an empty result is never retried.
+        # Left on auto-detect, Whisper sometimes loops one phrase or silently
+        # drops most of a noisy clip and invents timings that drift from the
+        # audio. When that is caught, the clip's own caption language is a safe
+        # second guess before giving up. Silence is not a wrong guess, so an
+        # empty result is never retried.
         if result["words"] and not usable(result) and requested_language is None:
             hint = (subtitle_language or "").strip()
             if hint and hint not in {"auto", "multi"}:
@@ -1097,15 +1128,21 @@ def generate_ass_from_cut_audio(
 
     if not words and fallback_transcript:
         all_words = extract_words_from_transcript(fallback_transcript)
-        words = filter_and_offset_words(all_words, clip_start_ms, clip_end_ms)
-        if words:
+        fallback_words = filter_and_offset_words(all_words, clip_start_ms, clip_end_ms)
+        # Only take the transcript when it actually covers the clip; an empty or
+        # partial caption track (a few cues for a five-hour VOD) is worse than
+        # the sparse Whisper text it replaced.
+        if fallback_words and not is_sparse_transcription(fallback_words, clip_duration_ms):
+            words = fallback_words
             source_language = detect_language(" ".join(str(w["text"]) for w in words[:80]))
+        else:
+            log.warning("transcript fallback skipped for job %s (%s words)", job_id, len(fallback_words))
 
     if rec := _timing_source_override():
         if rec == "transcript" and fallback_transcript:
             all_words = extract_words_from_transcript(fallback_transcript)
             candidate = filter_and_offset_words(all_words, clip_start_ms, clip_end_ms)
-            if candidate:
+            if candidate and not is_sparse_transcription(candidate, clip_duration_ms):
                 words = candidate
                 source_language = detect_language(" ".join(str(w["text"]) for w in words[:80]))
 

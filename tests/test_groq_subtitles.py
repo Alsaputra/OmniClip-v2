@@ -79,6 +79,53 @@ def test_hallucinated_transcription_is_rejected():
     assert not subtitles.is_hallucinated_transcription(honest)
 
 
+def test_sparse_transcription_is_rejected_against_the_clip_length():
+    # Job 58: 65 words, 21% coverage, a 28-second hole, clip is 178 seconds.
+    sparse = [
+        {"text": "KAMU", "start_ms": 0, "end_ms": 400},
+        {"text": "MENINGGAL", "start_ms": 400, "end_ms": 900},
+        {"text": "anjir", "start_ms": 140000, "end_ms": 140400},
+        {"text": "sumpah", "start_ms": 140400, "end_ms": 141000},
+        {"text": "ok", "start_ms": 170000, "end_ms": 170400},
+    ]
+    assert subtitles.is_sparse_transcription(sparse, 178000)
+    # Words only inside a short window at the start: full coverage inside
+    # the first/last span, but 150 seconds of clip with no words at all.
+    head_only = [
+        {"text": f"w{i}", "start_ms": i * 500, "end_ms": i * 500 + 450} for i in range(20)
+    ]
+    assert subtitles.is_sparse_transcription(head_only, 178000)
+    # A dense clip that covers the whole length is accepted.
+    dense = [
+        {"text": f"w{i}", "start_ms": i * 1000, "end_ms": i * 1000 + 800} for i in range(80)
+    ]
+    assert not subtitles.is_sparse_transcription(dense, 80000)
+    assert not subtitles.is_sparse_transcription([], 80000)
+
+
+def test_sparse_whisper_falls_back_to_the_youtube_transcript(monkeypatch, tmp_path):
+    """Whisper dropped most of job 58; the captions must use the real transcript."""
+    sparse = [
+        {"text": "KAMU", "start_ms": 0, "end_ms": 400},
+        {"text": "MENINGGAL", "start_ms": 400, "end_ms": 900},
+    ]
+    transcript = [
+        {"text": f"kata{i}", "start_ms": i * 400, "end_ms": i * 400 + 380} for i in range(200)
+    ]
+    monkeypatch.setattr(subtitles, "settings", _with_settings(
+        groq_api_key="gsk-test", subtitle_source_language="", subtitle_translate=False,
+        subtitle_ariaseta_editor=False))
+    monkeypatch.setattr(subtitles, "transcribe_with_groq", lambda *a, **k: {"words": sparse, "language": "Indonesian"})
+    audio = tmp_path / "cut.mp3"
+    audio.write_bytes(b"fake-mp3")
+
+    ass_path = subtitles.generate_ass_from_cut_audio(
+        audio, 58, transcript, 0, 80000, duration_sec=80.0, subtitle_language="id")
+    content = open(ass_path, encoding="utf-8").read()
+    assert "KATA199" in content.upper()
+    assert "MENINGGAL" not in content.upper()
+
+
 def test_language_names_compare_equal_to_codes():
     assert subtitles.language_code("Indonesian") == "id"
     assert subtitles.language_code("chinese") == "zh"

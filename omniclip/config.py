@@ -71,7 +71,7 @@ class TelegramConfig:
     delete_local_after_upload: bool = field(
         default_factory=lambda: env_bool("TELEGRAM_DELETE_LOCAL_AFTER_UPLOAD", True)
     )
-    max_upload_bytes: int = field(default_factory=lambda: env_int("TELEGRAM_MAX_UPLOAD_BYTES", 50 * 1024 * 1024))
+    max_upload_bytes: int = field(default_factory=lambda: env_int("TELEGRAM_MAX_UPLOAD_BYTES", 100 * 1024 * 1024))
 
 
 @dataclass(frozen=True)

@@ -317,11 +317,18 @@ Media dan subtitle:
 > menolak menggabung baris melewati jeda hening. Hasilnya stabil, tetapi timing
 > per kata terbaik tetap datang dari Whisper.
 
+Output Whisper tidak langsung dipakai. Dua pola ditolak: frasa yang diulang di
+seluruh klip (`is_hallucinated_transcription`) dan transkripsi yang terlalu
+jarang untuk panjang klip (`is_sparse_transcription`, diukur terhadap durasi
+klip bukan jarak kata pertama ke terakhir). Kalau ditolak, caption jatuh ke
+transkrip YouTube yang tersimpan di job bila transkrip itu cukup padat; kalau
+tidak, barulah Whisper dipakai apa adanya.
+
 Kirim ke Telegram:
 
 | Variabel | Default | Keterangan |
 | --- | --- | --- |
-| `TELEGRAM_MAX_UPLOAD_BYTES` | `52428800` | batas Bot API (50 MB) |
+| `TELEGRAM_MAX_UPLOAD_BYTES` | `104857600` | batas unggah file ke Telegram (100 MB) |
 | `TELEGRAM_DELETE_LOCAL_AFTER_UPLOAD` | `true` | hapus file lokal setelah terkirim |
 
 Google Drive (opsional, untuk klip besar):
