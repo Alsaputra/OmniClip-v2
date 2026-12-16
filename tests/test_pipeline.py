@@ -62,6 +62,16 @@ def test_filter_complex_variants() -> None:
     assert "crop=1920:1080" in wide
 
 
+def test_vlog_layout_blurs_edges_and_leaves_captions_transparent() -> None:
+    vlog = build_filter_complex("vlog", None, "9:16")
+    # Full-size footage over a blurred fill; captions use that blur, no box.
+    assert "scale=1080:1920" in vlog and "crop=1080:1920" in vlog
+    assert "force_original_aspect_ratio=decrease[fg]" in vlog
+    assert "boxblur=40:2" in vlog
+    assert "drawbox" not in vlog
+    assert vlog.endswith("[v]")
+
+
 def test_keep_filter_and_ranges() -> None:
     ranges = [(0.5, 2.0), (3.0, 5.5)]
     built = build_keep_segments_filter(ranges)

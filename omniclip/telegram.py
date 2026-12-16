@@ -16,6 +16,23 @@ API = "https://api.telegram.org"
 CACHE_CHAT_KEY = "telegram_last_chat_id"
 
 
+class _IPv4Transport(httpx.HTTPTransport):
+    """HTTP transport that never opens an IPv6 socket.
+
+    api.telegram.org publishes an AAAA record for an address this host cannot
+    reach, and Python's resolver hands back the IPv6 entry first. The TLS
+    handshake then blocks until the timeout: on 2026-12-15 a finished analysis
+    was never delivered because of exactly that.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(retries=1, local_address="0.0.0.0")
+
+
+def _client(timeout: float) -> httpx.Client:
+    return httpx.Client(timeout=httpx.Timeout(timeout, connect=10), transport=_IPv4Transport())
+
+
 def _token() -> str:
     return settings.telegram.bot_token
 
@@ -81,15 +98,22 @@ def send_message(text: str, chat_id: str | None = None, reply_markup: dict | Non
         payload["reply_markup"] = reply_markup
     if parse_mode:
         payload["parse_mode"] = parse_mode
-    try:
-        response = httpx.post(f"{API}/bot{token}/sendMessage", json=payload, timeout=15)
-        if response.status_code >= 300:
-            log.error("sendMessage failed (%s): %s", response.status_code, response.text[:300])
-            return False
-        return True
-    except httpx.HTTPError as exc:
-        log.error("sendMessage exception: %s", exc)
-        return False
+    for attempt in (1, 2, 3):
+        try:
+            with _client(20) as client:
+                response = client.post(f"{API}/bot{token}/sendMessage", json=payload)
+            if response.status_code >= 300:
+                log.error("sendMessage failed (%s): %s", response.status_code, response.text[:300])
+                # Telegram answers 429 with retry_after; anything else is a
+                # content problem that a retry cannot fix.
+                if response.status_code != 429:
+                    return False
+            else:
+                return True
+        except httpx.HTTPError as exc:
+            log.warning("sendMessage attempt %s failed: %s", attempt, exc)
+    log.error("sendMessage gave up after 3 attempts")
+    return False
 
 
 def send_video(path: str | Path, caption: str = "", chat_id: str | None = None) -> bool:
@@ -102,15 +126,10 @@ def send_video(path: str | Path, caption: str = "", chat_id: str | None = None) 
     if len(caption) > 1024:
         caption = caption[:1020] + "..."
     try:
-        with file_path.open("rb") as handle:
+        with file_path.open("rb") as handle, _client(300) as client:
             files = {"video": (file_path.name, handle, "video/mp4")}
             data = {"chat_id": target, "caption": caption, "supports_streaming": "true"}
-            response = httpx.post(
-                f"{API}/bot{token}/sendVideo",
-                data=data,
-                files=files,
-                timeout=300,
-            )
+            response = client.post(f"{API}/bot{token}/sendVideo", data=data, files=files)
         if response.status_code >= 300:
             log.error("sendVideo failed (%s): %s", response.status_code, response.text[:300])
             return False
@@ -125,11 +144,11 @@ def answer_callback_query(callback_query_id: str, text: str = "") -> bool:
     if not token or not callback_query_id:
         return False
     try:
-        response = httpx.post(
-            f"{API}/bot{token}/answerCallbackQuery",
-            json={"callback_query_id": callback_query_id, "text": text[:200]},
-            timeout=10,
-        )
+        with _client(10) as client:
+            response = client.post(
+                f"{API}/bot{token}/answerCallbackQuery",
+                json={"callback_query_id": callback_query_id, "text": text[:200]},
+            )
         return response.status_code < 300
     except httpx.HTTPError as exc:
         log.error("answerCallbackQuery exception: %s", exc)
@@ -141,21 +160,22 @@ def download_file(file_id: str, storage_path: str) -> str | None:
     if not token or not file_id:
         return None
     try:
-        info = httpx.get(f"{API}/bot{token}/getFile", params={"file_id": file_id}, timeout=20)
-        if info.status_code >= 300:
-            log.error("getFile failed: %s", info.text[:300])
-            return None
-        remote_path = (info.json().get("result") or {}).get("file_path") or ""
-        if not remote_path:
-            return None
-        download = httpx.get(f"{API}/file/bot{token}/{remote_path}", timeout=180)
-        if download.status_code >= 300:
-            log.error("file download failed: %s", download.text[:300])
-            return None
-        target = Path(storage_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(download.content)
-        return str(target)
+        with _client(20) as client:
+            info = client.get(f"{API}/bot{token}/getFile", params={"file_id": file_id})
+            if info.status_code >= 300:
+                log.error("getFile failed: %s", info.text[:300])
+                return None
+            remote_path = (info.json().get("result") or {}).get("file_path") or ""
+            if not remote_path:
+                return None
+            download = client.get(f"{API}/file/bot{token}/{remote_path}", timeout=180)
+            if download.status_code >= 300:
+                log.error("file download failed: %s", download.text[:300])
+                return None
+            target = Path(storage_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(download.content)
+            return str(target)
     except httpx.HTTPError as exc:
         log.error("downloadFile exception: %s", exc)
         return None

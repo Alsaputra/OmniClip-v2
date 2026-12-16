@@ -6,12 +6,17 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import cache, db, prompts, telegram, trends
 from .config import CLIPS_DIR, TEMP_DIR, settings
 from .providers import ProviderError, build_chain, call_with_fallback
+
+if TYPE_CHECKING:
+    from .providers import Provider
 from .subtitles import (
     extract_subtitles_from_url,
     extract_words_from_transcript,
@@ -126,7 +131,7 @@ def _find_phrase(norms: list[str], phrase: Any, near_ms: int | None = None,
 
 
 def anchor_segment(words: list[dict[str, Any]], segment: dict[str, Any],
-                   min_sec: int = 8, max_sec: int = 45) -> dict[str, Any] | None:
+                   min_sec: int = 8, max_sec: int | None = None) -> dict[str, Any] | None:
     """Re-derive keep windows from the spoken phrases instead of model times.
 
     The model reliably quotes what was said but not when; anchoring the
@@ -136,6 +141,7 @@ def anchor_segment(words: list[dict[str, Any]], segment: dict[str, Any],
     """
     if not words or not isinstance(segment, dict):
         return None
+    max_sec = max_sec if max_sec is not None else settings.clip_max_seconds
     norms = [_normalise_word(word.get("text")) for word in words]
     times = [int(word["start_ms"]) for word in words]
     last_ms = int(words[-1]["end_ms"])
@@ -185,6 +191,55 @@ def anchor_segment(words: list[dict[str, Any]], segment: dict[str, Any],
     return segment
 
 
+def _analyze_chunks(chain: list["Provider"], system_prompt: str, chunk_list: list[str],
+                    content_type: str, workers: int, retries: int,
+                    cooldown: int = 60) -> tuple[list[tuple[int, str, str]], list[tuple[int, str]]]:
+    """Analyze every chunk, retrying the failed ones after a cooldown.
+
+    A failed chunk is nearly always a rate limit (Groq 429) or an upstream
+    outage (9router 503, XXNX 522) that clears in a minute. One pass left whole
+    transcript sections unanalyzed on 2026-12-15, so the failures get another
+    round with a fresh provider chain instead of being dropped.
+    """
+    results: list[tuple[int, str, str]] = []
+    failures: list[tuple[int, str]] = []
+    pending = list(range(len(chunk_list)))
+
+    rounds = max(0, retries) + 1
+    for round_index in range(rounds):
+        if not pending:
+            break
+        if round_index > 0:
+            wait = cooldown * round_index
+            log.info("retrying %s failed chunk(s) in %ss: %s", len(pending), wait,
+                     ", ".join(str(index + 1) for index in sorted(pending)))
+            time.sleep(wait)
+        still_failed: list[tuple[int, str]] = []
+        batch = pending
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batch)))) as pool:
+            def run_chunk(index: int) -> tuple[int, str, str]:
+                user_prompt = prompts.build_user_prompt(
+                    chunk_list[index], index, len(chunk_list), content_type
+                )
+                raw_text, label, _ = call_with_fallback(chain, system_prompt, user_prompt)
+                return index, raw_text, label
+
+            futures = {pool.submit(run_chunk, index): index for index in batch}
+            for future in as_completed(futures):
+                index = futures[future]
+                try:
+                    results.append(future.result())
+                except ProviderError as exc:
+                    still_failed.append((index, str(exc)))
+                    log.error("chunk %s/%s failed on round %s: %s",
+                              index + 1, len(chunk_list), round_index + 1, exc)
+
+        pending = [index for index, _ in still_failed]
+        failures = still_failed
+
+    return results, failures
+
+
 def analyze(
     video_url: str,
     chat_id: str | None = None,
@@ -209,7 +264,9 @@ def analyze(
         )
         return []
 
-    chunks = prompts.chunk_transcript(build_timestamped_transcript(raw_words), 25000)
+    chunks = prompts.chunk_transcript(
+        build_timestamped_transcript(raw_words), settings.analysis_chunk_chars
+    )
     system_prompt = prompts.build_system_prompt(content_type, campaign_rules, campaign_brief)
     chain = build_chain()
     if not chain:
@@ -220,23 +277,34 @@ def analyze(
         return []
 
     all_clips: list[dict[str, Any]] = []
-    active_index = 0
     used_label = chain[0].label
 
-    for index, chunk in enumerate(chunks):
-        user_prompt = prompts.build_user_prompt(chunk, index, len(chunks), content_type)
-        try:
-            raw_text, used_label, active_index = call_with_fallback(chain, system_prompt, user_prompt, active_index)
-        except ProviderError as exc:
-            telegram.send_message(
-                f"❌ Gagal menganalisis video dengan {used_label}: {exc}\nVideo: {video_url}", chat_id=chat_id
-            )
-            continue
+    # Chunks are independent, so they run together. Sequentially a 10-chunk
+    # transcript spent 15+ minutes in the fallbacks alone (OpenRouter needs ~95s
+    # per chunk).
+    workers = max(1, min(settings.analysis_concurrency, len(chunks)))
+    results, failures = _analyze_chunks(
+        chain, system_prompt, chunks, content_type, workers,
+        settings.analysis_chunk_retries, settings.analysis_retry_cooldown,
+    )
+
+    for index, raw_text, label in sorted(results):
+        used_label = label
         clips = prompts.parse_ai_response(raw_text)
         for clip in clips:
             if isinstance(clip, dict):
                 clip["_chunk_index"] = index
                 all_clips.append(clip)
+
+    if failures:
+        failed_chunks = ", ".join(str(index + 1) for index, _ in sorted(failures))
+        telegram.send_message(
+            f"⚠️ {len(failures)} dari {len(chunks)} bagian transkrip tetap gagal "
+            f"setelah {settings.analysis_chunk_retries} percobaan ulang "
+            f"(bagian {failed_chunks}). Hasil dari bagian lain tetap dipakai.\n"
+            f"Detail terakhir: {failures[-1][1][:200]}\nVideo: {video_url}",
+            chat_id=chat_id,
+        )
 
     if not all_clips:
         telegram.send_message(
@@ -448,13 +516,25 @@ def analyze(
         "gaming": "🎯 *HASIL ANALISIS GAMEPLAY GAMING*\n\n",
         "vlog": "🎯 *HASIL ANALISIS VIRAL VLOG*\n\n",
     }.get(content_type, "🎯 *HASIL ANALISIS VIRAL PODCAST*\n\n")
-    message = (
+    # One message per clip. A single summary of five clips runs past Telegram's
+    # length and formatting limits, and a rejection there loses the whole batch.
+    delivered = 0
+    intro = (
         header
         + f"OmniClip berhasil menemukan {len(created)} momen viral potensial:\n\n"
-        + "\n".join(summary_lines)
-        + f"Pilih klip dan bahasa subtitle yang ingin dirender:\n\n🤖 Analisis oleh: {used_label}"
     )
-    telegram.send_message(message, chat_id=chat_id, reply_markup={"inline_keyboard": keyboard})
+    if telegram.send_message(intro, chat_id=chat_id):
+        delivered += 1
+    for index, job_id in enumerate(created):
+        body = summary_lines[index].strip()
+        if index == len(created) - 1:
+            body += f"\n\n🤖 Analisis oleh: {used_label}\nPilih klip dan bahasa subtitle yang ingin dirender:"
+        buttons = [row for row in keyboard if any(f"_{job_id}_" in item["callback_data"] for item in row)]
+        if telegram.send_message(body, chat_id=chat_id, reply_markup={"inline_keyboard": buttons}):
+            delivered += 1
+    if delivered < len(created) + 1:
+        log.error("analysis %s: %s of %s Telegram messages delivered",
+                  video_url, delivered, len(created) + 1)
     return created
 
 

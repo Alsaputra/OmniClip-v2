@@ -36,10 +36,17 @@ kampanye mengikuti versi aslinya.
   paling berpotensi viral beserta judul, hook, dan teks thumbnail.
 - **Subtitle presisi**: batas kalimat di-snap ke kata asli di transkrip, jadi
   klip tidak mulai/berhenti di tengah kata.
+- **Subtitle multi-bahasa**: audio ditranskripsi dalam bahasa yang benar-benar
+  diucapkan, lalu diterjemahkan per kalimat ke bahasa yang dipilih. Kata
+  terjemahan disebar ke rentang waktu kalimat aslinya, jadi caption tetap
+  menempel ke suara.
 - **Animasi karaoke**: setiap kata berwarna putih lalu berubah kuning tepat
   saat diucapkan.
-- **Layout per tipe konten**: podcast (background blur), vlog (crop penuh),
-  gaming (split-screen gameplay + wajah).
+- **Layout per tipe konten**: podcast (background blur), vlog (footage ukuran
+  penuh di atas pita blur, caption di pita itu), gaming (split-screen gameplay
+  + wajah).
+- **Dukungan CJK**: caption Mandarin/Jepang/Korea memakai font yang punya
+  glyph-nya, ukuran lebih kecil, dan tanpa spasi antar kata.
 - **Keep-segments**: bagian yang membosankan di tengah klip bisa dibuang tanpa
   merusak sinkronisasi subtitle.
 - **Kirim ke Telegram**: klip dikirim otomatis; file di atas batas upload
@@ -67,7 +74,7 @@ Telegram  ──webhook──▶  FastAPI (omniclip-web)
 | Worker | arq + Redis (`max_jobs = 1`, render serial) |
 | Database | SQLite (`data/omniclip.sqlite3`) |
 | Media | ffmpeg + ffprobe + yt-dlp |
-| AI | rantai provider OpenAI-compatible (9router, XXNX, OpenRouter, Ariaseta, Gemini) |
+| AI | rantai provider OpenAI-compatible (9router, XXNX, OpenRouter, Ariaseta, Gemini, Groq) |
 | Telegram | Bot API lewat webhook, `httpx` |
 | Automasi | n8n opsional untuk update yang tidak ditangani Python |
 
@@ -77,13 +84,13 @@ Telegram  ──webhook──▶  FastAPI (omniclip-web)
 | `omniclip/worker.py` | arq worker: `job_analyze`, `job_render`, `job_hunt`, cron prune |
 | `omniclip/analyze.py` | Transkrip, analisis AI, penjangkaran segmen ke kata asli |
 | `omniclip/render.py` | Pipeline ffmpeg: potong, vertical, subtitle, keep-segments |
-| `omniclip/subtitles.py` | Caption YouTube, snap batas kalimat, generate ASS |
+| `omniclip/subtitles.py` | Caption YouTube, snap batas kalimat, transkripsi, terjemahan, generate ASS |
 | `omniclip/webhook.py` | Alur campaign dan perintah Telegram |
 | `omniclip/trends.py` | Pencarian video trending YouTube |
 | `omniclip/providers.py` | Rantai provider AI |
 | `deploy/` | systemd unit, Caddyfile, skrip deploy |
 | `scripts/` | Skrip uji end-to-end dan probe manual |
-| `tests/` | 68+ tes pytest |
+| `tests/` | 108 tes pytest |
 
 ## Kebutuhan sistem
 
@@ -272,9 +279,19 @@ Provider AI (minimal satu diisi; urutan rantai diatur `AI_PRIMARY_PROVIDER`):
 
 | Variabel | Keterangan |
 | --- | --- |
-| `AI_PRIMARY_PROVIDER` | `ninerouter` (default), `gemini`, `ariaseta`, atau `tokenrouter` |
+| `AI_PRIMARY_PROVIDER` | `ninerouter` (default), `groq`, `gemini`, `ariaseta`, atau `tokenrouter` |
 | `NINEROUTER_API_KEY` / `NINEROUTER_BASE_URL` / `NINEROUTER_MODEL` | provider utama bawaan |
-| `XXNXROUTER_API_KEY`, `OPENROUTER_API_KEY`, `ARIASETA_API_KEY`, `GEMINI_API_KEY`, `TOKENROUTER_API_KEY` | fallback |
+| `XXNXROUTER_API_KEY`, `OPENROUTER_API_KEY`, `ARIASETA_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `TOKENROUTER_API_KEY` | fallback |
+
+Analisis (paralel per potongan transkrip):
+
+| Variabel | Default | Keterangan |
+| --- | --- | --- |
+| `ANALYSIS_CHUNK_CHARS` | `8000` | karakter transkrip per panggilan AI. Groq free tier membatasi 8.000 token/menit; prompt sistem ~5.500 karakter, jadi 8.000 aman |
+| `ANALYSIS_CONCURRENCY` | `3` | potongan yang dianalisis bersamaan |
+| `ANALYSIS_CHUNK_RETRIES` | `2` | percobaan ulang per potongan yang gagal |
+| `ANALYSIS_RETRY_COOLDOWN` | `60` | jeda dasar antar percobaan (dikali nomor ronde) |
+| `CLIP_MAX_SECONDS` | `180` | plafon durasi klip. Ini batas aman, bukan target: prompt meminta model memilih durasi terpendek yang menuntaskan kalimat |
 
 Media dan subtitle:
 
@@ -284,9 +301,14 @@ Media dan subtitle:
 | `YTDLP_PROXY` | kosong | proxy untuk yt-dlp, mis. `http://127.0.0.1:40000` |
 | `YTDLP_COOKIES` | kosong | file cookie Netscape untuk video yang butuh login |
 | `FFMPEG_PROXY` | kosong | proxy untuk unduhan ffmpeg |
+| `YTDLP_DOWNLOAD_ATTEMPTS` | `4` | unduhan sumber diulang dari awal sebanyak ini (proxy WARP sering balas 502) |
+| `YTDLP_SUBTITLE_ATTEMPTS` | `4` | percobaan ambil track subtitle YouTube |
 | `SUBTITLE_TIMING_SOURCE` | `whisper` | `transcript` memakai cue YouTube, `whisper` memakai Groq/OpenAI bila key ada |
-| `GROQ_API_KEY` | kosong | timing kata presisi lewat Whisper (opsional) |
-| `SUBTITLE_ARIASETA_EDITOR` | `true` | perbaiki salah ejaan ASR dengan Ariaseta |
+| `GROQ_API_KEY` | kosong | Whisper (timing kata) sekaligus model teks Groq untuk koreksi ejaan dan terjemahan |
+| `GROQ_CHAT_MODEL` | `openai/gpt-oss-120b` | model teks Groq |
+| `SUBTITLE_SOURCE_LANGUAGE` | kosong | bahasa yang diucapkan di audio. Kosong = Whisper mendeteksi sendiri |
+| `SUBTITLE_TRANSLATE` | `true` | terjemahkan caption ke bahasa yang dipilih pengguna |
+| `SUBTITLE_ARIASETA_EDITOR` | `true` | perbaiki salah ejaan ASR (Groq dulu, Ariaseta cadangan) |
 | `CLIP_RETENTION_DAYS` | `7` | klip lebih tua dihapus cron harian |
 
 > **Catatan penting soal subtitle.** Bila `GROQ_API_KEY` kosong, timing kata
@@ -424,21 +446,34 @@ curl -X POST http://127.0.0.1:9120/api/process-video \
 ## Cara kerja pipeline
 
 1. **Ambil transkrip.** yt-dlp mengunduh caption (`--write-auto-subs
-   --write-subs --sub-format srt`). Bila `GROQ_API_KEY` diisi, audio diekstrak
-   dan ditranskrip Whisper untuk timing kata yang lebih akurat.
+   --write-subs --sub-format srt`), dengan `--ignore-errors` dan beberapa
+   percobaan karena YouTube sering membalas 429 untuk satu track saja. Bila
+   `GROQ_API_KEY` diisi, audio diekstrak dan ditranskrip Whisper. Whisper
+   diminta menulis bahasa yang **diucapkan** (`SUBTITLE_SOURCE_LANGUAGE`,
+   kosong = deteksi otomatis); memaksa bahasa subtitle di sini membuat Whisper
+   menerjemahkan dan timing-nya lepas dari suara.
 2. **Analisis AI.** Transkrip diberi timestamp (`[HH:MM:SS] kalimat`), dipecah
-   per chunk, lalu tiap chunk dikirim ke rantai provider. Provider yang gagal
-   diulang di provider berikutnya.
+   jadi potongan `ANALYSIS_CHUNK_CHARS`, lalu `ANALYSIS_CONCURRENCY` potongan
+   dikirim bersamaan ke rantai provider. Provider yang gagal diulang di provider
+   berikutnya, dan potongan yang tetap gagal dicoba ulang setelah jeda. Bila
+   sebagian tetap gagal, pengguna diberi tahu bagian mana yang hilang dan hasil
+   bagian lain tetap dipakai.
 3. **Penjangkaran segmen.** Timestamp dari AI tidak dipercaya. Setiap segmen
    dicari ulang memakai `start_phrase`/`end_phrase` di daftar kata asli, lalu
    `start_time`, `end_time`, dan `keep_segments` dihitung ulang. Segmen yang
    frasanya tidak ditemukan dibuang.
 4. **Pilih klip terbaik.** Setelah penjangkaran, top-N segmen diambil sesuai
-   `clip_count` agar segmen halusinasi tidak menghabiskan kuota.
+   `clip_count` agar segmen halusinasi tidak menghabiskan kuota. Ringkasan
+   analisis dikirim satu pesan per klip; satu pesan raksasa rawan ditolak
+   Telegram dan menghilangkan seluruh batch tombol.
 5. **Render.** ffmpeg memotong rentang, menyusun layout 9:16, membakar ASS,
-   dan mengompres bila melebihi batas Telegram.
+   dan mengompres bila melebihi batas Telegram. Unduhan sumber diulang dari
+   awal bila proxy membalas 502.
 6. **Kirim.** Klip dikirim ke chat; file besar diunggah ke Google Drive bila
-   dikonfigurasi.
+   dikonfigurasi. Semua panggilan Bot API memakai transport IPv4 karena
+   `api.telegram.org` punya AAAA record yang tidak terjangkau dari sebagian VPS,
+   dan handshake IPv6 yang menggantung pernah membuat klip selesai tidak pernah
+   terkirim.
 
 Detail subtitle:
 
@@ -449,6 +484,15 @@ Detail subtitle:
 - Durasi kata dibagi menurut panjang kata (jadi "remember" dapat waktu lebih
   banyak dari "a"), dibatasi ±75 ms/karakter.
 - Warna per kata: putih → kuning lewat `\t(delay,delay+60,\c&H0000D7FF&)`.
+- Bahasa: bila bahasa target berbeda dari bahasa yang diucapkan, tiap kalimat
+  diterjemahkan lewat model teks Groq, lalu kata hasil terjemahan disebar ke
+  rentang waktu kalimat aslinya. Kalau terjemahan gagal total, caption tetap
+  memakai teks asli, bukan campuran setengah terjemahan.
+- CJK: font diganti otomatis (`fc-match`) karena Montserrat menggambar kotak
+  kosong, ukuran 62 (bukan 78), dan kata digabung tanpa spasi.
+- Layout vlog menaruh footage ukuran penuh di atas pita blur; margin caption
+  dinaikkan ke 560 supaya blok dua baris tetap di pita itu, tidak menutupi
+  gambar.
 
 ## n8n (opsional)
 
@@ -468,7 +512,9 @@ jalan.
 ```
 
 Tes mencakup penjangkaran segmen, pemilihan track subtitle, pengelompokan baris
-ASS, durasi kata, animasi warna, chunking transkrip, dan alur webhook.
+ASS, durasi kata, animasi warna, chunking transkrip, retry potongan analisis,
+terjemahan subtitle, transport IPv4 Telegram, retry unduhan sumber, dan alur
+webhook.
 
 Beberapa skrip manual berguna saat debugging:
 
@@ -479,6 +525,7 @@ Beberapa skrip manual berguna saat debugging:
 | `scripts/show_settings.py` | provider dan model yang aktif |
 | `scripts/smoke_ai.py` | uji cepat rantai provider |
 | `scripts/smoke_api.py` | uji endpoint dengan token |
+| `scripts/healthcheck.sh` | probe yt-dlp; kalau YouTube menolak exit IP, WARP di-reconnect. Di VPS dijalankan cron tiap 10 menit (`/etc/cron.d/omniclip-warp-health`) |
 
 ## Pemecahan masalah
 
@@ -486,6 +533,14 @@ Beberapa skrip manual berguna saat debugging:
 YouTube membatasi IP datacenter. Pasang proxy (`YTDLP_PROXY`,
 `FFMPEG_PROXY`) dan/atau ekspor cookie browser ke file Netscape lalu isi
 `YTDLP_COOKIES`. Cookie cepat kedaluwarsa; perbarui bila error kembali.
+Proxy WARP bisa tetap "connect" sambil membalas 502 atau "Sign in to confirm
+you're not a bot"; `scripts/healthcheck.sh` menangani kasus itu dengan
+reconnect.
+
+**Klip selesai tapi tidak sampai ke Telegram**
+Host tanpa jalur IPv6 bisa menggantung di handshake ke `api.telegram.org`
+karena resolver memilih AAAA record. Kode sudah memaksa IPv4; kalau masih
+gagal, cek `journalctl -u omniclip-worker` untuk `sendVideo failed`.
 
 **`Requested format is not available` / signature error**
 yt-dlp butuh runtime JS (Deno atau Node). Pasang Deno, lalu pastikan yt-dlp
@@ -493,7 +548,10 @@ versi terbaru. Kode juga memakai `--remote-components ejs:github`.
 
 **Subtitle hilang atau tidak sinkron**
 Isi `GROQ_API_KEY` untuk timing kata dari Whisper. Tanpa itu, timing mengikuti
-cue YouTube yang durasinya tidak akurat.
+cue YouTube yang durasinya tidak akurat, dan log bisa menampilkan
+`whisper coverage too low`. Pastikan juga `SUBTITLE_SOURCE_LANGUAGE` kosong atau
+berisi bahasa yang benar-benar diucapkan; mengisinya dengan bahasa subtitle
+membuat Whisper menerjemahkan, bukan mentranskripsi.
 
 **Klip kosong / "tidak bisa dipetakan ke transkrip"**
 AI mengembalikan frasa yang tidak ada di transkrip. Naikkan kualitas model
@@ -501,7 +559,15 @@ provider atau turunkan `clip_count` agar pilihan lebih longgar.
 
 **Render menggantung**
 Worker serial; satu klip 45 detik butuh ±3–5 menit di 2 vCPU. Cek
-`sudo journalctl -u omniclip-worker -f`.
+`sudo journalctl -u omniclip-worker -f`. Waktu di unduhan bisa panjang karena
+proxy yang tidak stabil: `YTDLP_DOWNLOAD_ATTEMPTS` mengulang dari awal, dan
+percobaan terakhir mengunduh penuh lalu memotong lokal.
+
+**Analisis lama / sebagian potongan gagal**
+Rantai provider gratis sering balas 429/413/503. Turunkan
+`ANALYSIS_CONCURRENCY` ke 1–2 bila provider menolak karena rate limit, dan
+pastikan `ANALYSIS_CHUNK_CHARS` tetap di bawah kapasitas token per menit
+penyedia. Potongan yang tetap gagal dilaporkan ke chat dengan nomor bagiannya.
 
 **Webhook 403**
 `TELEGRAM_WEBHOOK_SECRET` di server berbeda dengan `secret_token` saat
@@ -513,8 +579,11 @@ variabel itu untuk mengizinkan semua.
 
 **Klip tidak terkirim**
 Ukuran melebihi `TELEGRAM_MAX_UPLOAD_BYTES` dan Google Drive belum
-dikonfigurasi. Isi kredensial Drive atau turunkan bitrate lewat
-`CLIP_RETENTION_DAYS`/pengaturan kompresi.
+dikonfigurasi. Isi kredensial Drive, atau pakai `aspect_ratio`/kualitas render
+yang lebih kecil.
+
+> Host tanpa jalur IPv6 juga bisa membuat `sendVideo` menggantung sampai
+> timeout; kode sudah memaksa IPv4 lewat `_IPv4Transport`.
 
 ## Lisensi
 

@@ -4,6 +4,7 @@ Ported from App\\Services\\SubtitleGeneratorService (the ASS pipeline).
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import shutil
@@ -293,7 +294,7 @@ def snap_boundaries(
             )
 
         max_end_ms = est_end + 4500
-        max_clip_ms = 65000
+        max_clip_ms = max(65_000, settings.clip_max_seconds * 1000)
         while snapped_end_idx < len(words) - 1:
             if words[snapped_end_idx]["end_ms"] - snapped_start >= max_clip_ms:
                 break
@@ -345,6 +346,59 @@ def is_word_coverage_too_low(words: list[dict[str, Any]]) -> bool:
     return covered / total_ms < 0.15
 
 
+CJK_PATTERN = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+ID_STOPWORDS = {"yang", "dan", "itu", "aku", "saya", "kamu", "tidak", "untuk", "dengan", "ini", "apa", "bisa"}
+EN_STOPWORDS = {"the", "and", "you", "that", "this", "what", "with", "have", "not", "for", "are", "was"}
+
+
+def contains_cjk(words: list[dict[str, Any]]) -> bool:
+    return any(CJK_PATTERN.search(str(word.get("text") or "")) for word in words)
+
+
+def resolve_caption_font(font_name: str, words: list[dict[str, Any]]) -> str:
+    """Chinese/Japanese captions need a font that actually has those glyphs.
+
+    Montserrat renders CJK as empty boxes, so the font is swapped only when the
+    text needs it.
+    """
+    if not contains_cjk(words):
+        return font_name
+    if shutil.which("fc-match"):
+        result = run(["fc-match", "-f", "%{family}", "sans-serif:lang=zh"], timeout=10)
+        family = (result.stdout or "").split(",")[0].strip()
+        if result.returncode == 0 and family and "dejavu" not in family.lower():
+            return family
+    return "Droid Sans Fallback"
+
+
+
+def detect_language(text: str) -> str | None:
+    """Cheap language guess for the cases Whisper does not report one.
+
+    Script detection is exact; for Latin text a stopword count separates
+    Indonesian from English well enough to decide whether a translation is
+    needed at all.
+    """
+    sample = (text or "").strip()
+    if not sample:
+        return None
+    if CJK_PATTERN.search(sample):
+        if re.search(r"[\u3040-\u30ff]", sample):
+            return "ja"
+        if re.search(r"[\uac00-\ud7af]", sample):
+            return "ko"
+        return "zh"
+    words = set(re.findall(r"[a-z']+", sample.lower()))
+    if not words:
+        return None
+    indo = len(words & ID_STOPWORDS)
+    english = len(words & EN_STOPWORDS)
+    if indo == english == 0:
+        return None
+    return "id" if indo > english else "en"
+
+
+
 def transcribe_with_groq(audio_path: str | Path, api_key: str, language: str | None = None,
                          prompt_hint: str | None = None) -> dict[str, Any]:
     path = Path(audio_path)
@@ -355,8 +409,11 @@ def transcribe_with_groq(audio_path: str | Path, api_key: str, language: str | N
         "response_format": "verbose_json",
         "timestamp_granularities[]": "word",
     }
+    # ``language`` must be the language actually spoken. Passing the subtitle
+    # language here made Whisper translate the audio (a Chinese podcast became
+    # loose English prose) and the words stopped matching the voice.
     language = (language or "").strip().lower()
-    if language in {"id", "en"}:
+    if language and language not in {"auto", "multi"} and len(language) <= 5:
         data["language"] = language
     if prompt_hint:
         data["prompt"] = prompt_hint.strip()[:250]
@@ -385,11 +442,76 @@ def transcribe_with_groq(audio_path: str | Path, api_key: str, language: str | N
         text = (item.get("word") or "").strip()
         if start is None or end is None or not text:
             continue
-        words.append({"text": text, "start_ms": int(round(float(start) * 1000)), "end_ms": int(round(float(end) * 1000))})
+        start_ms = int(round(float(start) * 1000))
+        end_ms = int(round(float(end) * 1000))
+        words.append({"text": text, "start_ms": start_ms, "end_ms": max(end_ms, start_ms + 40)})
     return {"words": words, "language": payload.get("language")}
 
 
 # ------------------------------------------------------------- ai subtitle edit
+
+LANGUAGE_NAMES = {
+    "id": "Indonesian",
+    "en": "English",
+    "ms": "Malay",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "ar": "Arabic",
+    "hi": "Hindi",
+    "es": "Spanish",
+    "pt": "Portuguese",
+}
+
+
+def language_name(code: str | None) -> str:
+    base = (code or "").strip().lower().split("-")[0]
+    return LANGUAGE_NAMES.get(base, "the spoken language")
+
+
+def _groq_chat(system_prompt: str, user_prompt: str, timeout: int = 90,
+               json_mode: bool = True) -> str | None:
+    """One Groq chat completion. Returns the raw text or None on any failure."""
+    if not settings.groq_api_key:
+        return None
+    body: dict[str, Any] = {
+        "model": settings.groq_chat_model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.1,
+    }
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    try:
+        response = httpx.post(
+            f"{settings.groq_base_url.rstrip('/')}/chat/completions",
+            headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+            json=body,
+            timeout=timeout,
+        )
+    except httpx.HTTPError as exc:
+        log.warning("groq chat failed: %s", exc)
+        return None
+    if response.status_code >= 300:
+        log.warning("groq chat failed (%s): %s", response.status_code, response.text[:200])
+        return None
+    try:
+        return response.json()["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, ValueError) as exc:
+        log.warning("groq chat shape: %s", exc)
+        return None
+
+
+def _parse_json_payload(content: str | None) -> Any:
+    if not content:
+        return None
+    match = re.search(r"\{.*\}|\[.*\]", content, re.DOTALL)
+    try:
+        return json.loads(match.group(0) if match else content)
+    except (ValueError, TypeError):
+        return None
 
 
 def _aria_headers() -> dict[str, str]:
@@ -412,34 +534,42 @@ def request_ariaseta_json(system_prompt: str, user_prompt: str, timeout: int = 3
         if response.status_code >= 300:
             log.warning("ariaseta request failed (%s)", response.status_code)
             return None
-        content = response.json()["choices"][0]["message"]["content"]
-        import json
-
-        match = re.search(r"\{.*\}|\[.*\]", content, re.DOTALL)
-        return json.loads(match.group(0) if match else content)
+        return _parse_json_payload(response.json()["choices"][0]["message"]["content"])
     except (httpx.HTTPError, KeyError, ValueError) as exc:
         log.warning("ariaseta json request failed: %s", exc)
         return None
 
 
-def refine_words_with_ariaseta(words: list[dict[str, Any]], context: str | None = None) -> list[dict[str, Any]]:
-    if not settings.ariaseta_key or len(words) < 2:
+def _chat_json(system_prompt: str, user_prompt: str, timeout: int = 90) -> Any:
+    """Groq first, Ariaseta second. Both answer JSON."""
+    payload = _parse_json_payload(_groq_chat(system_prompt, user_prompt, timeout=timeout))
+    if payload is not None:
+        return payload
+    return request_ariaseta_json(system_prompt, user_prompt, timeout=min(timeout, 60))
+
+
+def refine_words_with_groq(words: list[dict[str, Any]], context: str | None = None,
+                           language: str | None = None) -> list[dict[str, Any]]:
+    """Repair ASR spelling without moving a single timestamp.
+
+    Only the text changes; a rewrite that returns a different item count is
+    dropped because the timings would no longer line up with the voice.
+    """
+    if len(words) < 2:
         return words
-    chunks: list[list[dict[str, Any]]] = [words[i:i + 120] for i in range(0, len(words), 120)]
+    system = (
+        "You are a subtitle editor. Fix speech-to-text mistakes in "
+        f"{language_name(language)} using the surrounding context. Keep the exact same number "
+        "of items and the same order. Never translate. Reply with JSON only: {\"words\": [\"...\"]}."
+    )
     refined: list[dict[str, Any]] = []
-    for chunk in chunks:
+    step = 60
+    for start in range(0, len(words), step):
+        chunk = words[start:start + step]
         texts = [w["text"] for w in chunk]
-        system = (
-            "You are a subtitle editor. Fix ASR spelling mistakes in Indonesian or English. "
-            "Keep the exact same number of items and order. Reply with JSON only: {\"words\": [\"...\"]}."
-        )
-        user = f"Context: {context or 'video clip'}\nWords: {texts}"
-        result = request_ariaseta_json(system, user)
-        candidates = None
-        if isinstance(result, dict):
-            candidates = result.get("words")
-        elif isinstance(result, list):
-            candidates = result
+        user = f"Context: {context or 'short video clip'}\nWords: {json.dumps(texts, ensure_ascii=False)}"
+        result = _chat_json(system, user, timeout=60)
+        candidates = result.get("words") if isinstance(result, dict) else result
         if not isinstance(candidates, list) or len(candidates) != len(chunk):
             refined.extend(chunk)
             continue
@@ -447,6 +577,172 @@ def refine_words_with_ariaseta(words: list[dict[str, Any]], context: str | None 
             text = str(replacement).strip() or original["text"]
             refined.append({**original, "text": text})
     return refined
+
+
+def refine_words_with_ariaseta(words: list[dict[str, Any]], context: str | None = None) -> list[dict[str, Any]]:
+    return refine_words_with_groq(words, context)
+
+
+# ------------------------------------------------------- translation of words
+
+TRANSLATION_MAX_CHARS = 160
+TRANSLATION_GAP_MS = 700
+
+SENTENCE_END_PUNCT = (".", "?", "!", "。", "？", "！", "，", "、", ",")
+
+
+def endswith_sentence_punct(text: str) -> bool:
+    sample = str(text or "").strip()
+    while sample and sample[-1] in "\"'”’)":
+        sample = sample[:-1]
+    return sample.endswith(SENTENCE_END_PUNCT)
+
+
+def split_into_sentences(words: list[dict[str, Any]], max_chars: int = TRANSLATION_MAX_CHARS,
+                         gap_ms: int = TRANSLATION_GAP_MS) -> list[list[dict[str, Any]]]:
+    """Group ASR words into sentences, the unit a translation can be trusted on."""
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    length = 0
+    for word in words:
+        if current:
+            gap = int(word["start_ms"]) - int(current[-1]["end_ms"])
+            if gap >= gap_ms or length >= max_chars:
+                groups.append(current)
+                current, length = [], 0
+        current.append(word)
+        length += len(str(word["text"])) + 1
+        if endswith_sentence_punct(word["text"]):
+            groups.append(current)
+            current, length = [], 0
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _spread_translation(tokens: list[str], start_ms: int, end_ms: int,
+                        sentence_end: bool = False) -> list[dict[str, Any]]:
+    """Give each translated word a slice of the original sentence window."""
+    span = max(int(end_ms) - int(start_ms), 200)
+    weights = [max(2, len(token) + 1) for token in tokens]
+    total = sum(weights) or 1
+    out: list[dict[str, Any]] = []
+    elapsed = 0
+    for position, (token, weight) in enumerate(zip(tokens, weights)):
+        entry = {
+            "text": token,
+            "start_ms": int(start_ms) + int(span * elapsed / total),
+            "end_ms": int(start_ms) + int(span * (elapsed + weight) / total),
+        }
+        if sentence_end and position == len(tokens) - 1:
+            entry["break_after"] = True
+        out.append(entry)
+        elapsed += weight
+    return out
+
+
+def translate_words_with_groq(words: list[dict[str, Any]], target_language: str,
+                              context: str | None = None) -> list[dict[str, Any]] | None:
+    """Translate the transcript into ``target_language`` word by word.
+
+    Whisper only transcribes faithfully; asking it to translate produced loose
+    prose with timings that matched the model's imagination. Here the source
+    words keep their own timings, each sentence is translated as a unit, and the
+    translated words are spread across that sentence's real span, so captions
+    stay locked to the voice instead of drifting.
+
+    Returns None when nothing could be translated, so the caller can fall back
+    to the spoken text instead of showing a half-translated clip.
+    """
+    if not words or not settings.subtitle_translate or not settings.groq_api_key:
+        return None
+    sentences = split_into_sentences(words)
+    if not sentences:
+        return None
+
+    system = (
+        "You translate subtitles. Translate each item into "
+        f"{language_name(target_language)}. Keep the meaning, keep names and numbers, "
+        "drop filler sounds. Answer with JSON only: {\"lines\": [\"...\"]} and return exactly "
+        "one translated line per input line, in the same order."
+    )
+    translated: dict[int, str] = {}
+    batch: list[int] = []
+    batch_chars = 0
+
+    def flush() -> None:
+        nonlocal batch, batch_chars
+        if not batch:
+            return
+        payload = [{"i": i, "text": " ".join(str(w["text"]) for w in sentences[i])} for i in batch]
+        user = f"Context: {context or 'short video clip'}\nLines: {json.dumps(payload, ensure_ascii=False)}"
+        result = _chat_json(system, user, timeout=120)
+        lines = result.get("lines") if isinstance(result, dict) else result
+        if isinstance(lines, list):
+            for entry in lines:
+                if isinstance(entry, dict) and "i" in entry:
+                    translated[int(entry["i"])] = str(entry.get("text") or "").strip()
+            if len(lines) == len(batch) and all(isinstance(x, str) for x in lines):
+                for index, text in zip(batch, lines):
+                    translated[index] = str(text).strip()
+        batch, batch_chars = [], 0
+
+    for index, sentence in enumerate(sentences):
+        size = sum(len(str(w["text"])) + 1 for w in sentence)
+        if batch_chars + size > 2400:
+            flush()
+        batch.append(index)
+        batch_chars += size
+    flush()
+
+    out: list[dict[str, Any]] = []
+    missing = 0
+    for index, sentence in enumerate(sentences):
+        text = translated.get(index, "").strip()
+        tokens = [token for token in text.split() if token]
+        if not tokens:
+            missing += 1
+            out.extend(sentence)
+            continue
+        out.extend(_spread_translation(
+            tokens,
+            int(sentence[0]["start_ms"]),
+            int(sentence[-1]["end_ms"]),
+            sentence_end=endswith_sentence_punct(sentence[-1]["text"]),
+        ))
+    if missing == len(sentences):
+        return None
+    if missing:
+        log.warning("groq translation missed %s of %s sentences, kept the source", missing, len(sentences))
+    return out
+
+
+def adapt_words_to_language(words: list[dict[str, Any]], source_language: str | None,
+                            target_language: str | None, title: str | None = None) -> list[dict[str, Any]]:
+    """Turn transcribed words into captions in the language the viewer picked."""
+    if not words:
+        return words
+
+    def polish(items: list[dict[str, Any]], language: str | None) -> list[dict[str, Any]]:
+        if not settings.subtitle_ariaseta_editor:
+            return items
+        return refine_words_with_groq(items, title, language)
+
+    target = (target_language or "").strip().lower().split("-")[0]
+    source = (source_language or "").strip().lower().split("-")[0]
+    if not target or target == "auto":
+        return polish(words, source or None)
+    if source and source == target:
+        return polish(words, target)
+    if not source and target in {"id", "en"}:
+        # Unknown source: a short probe tells us whether any work is needed.
+        detected = detect_language(" ".join(str(w["text"]) for w in words[:80]))
+        if detected == target:
+            return polish(words, target)
+    translated = translate_words_with_groq(words, target, title or None)
+    if not translated:
+        return polish(words, source or None)
+    return translated
 
 
 # ------------------------------------------------------------- ass generation
@@ -549,22 +845,39 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font},78,&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,110,110,430,1
-Style: Title,{font},64,&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,8,90,90,260,1
+Style: Default,{font},{size},&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{outline},2,2,110,110,{caption_margin},1
+Style: Title,{font},64,&H00000000,&H0000D7FF,&H0000A5FF,&H80000000,-1,0,0,0,100,100,0,0,3,16,0,8,90,90,260,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
+# The vlog layout puts full-size footage above the middle. A 16:9 source scaled
+# to 1080 wide is 608 tall and sits at y=536..1144, so its bottom edge is close
+# to the middle of the 1080x1920 frame. Captions are anchored to the bottom of
+# the frame and grow upward, so a 560 margin keeps a two-line block at
+# y=1180..1360: inside the blur band under the footage, clear of the picture.
+CAPTION_MARGIN_V = 560
+
 
 def build_ass_content(lines: list[dict[str, Any]], font_name: str, title: str | None,
-                      duration_sec: float | None) -> str:
-    out = [ASS_HEADER.format(font=font_name)]
+                      duration_sec: float | None, caption_margin_v: int = 430) -> str:
+    cjk = any(contains_cjk(line.get("words") or []) for line in lines)
+    # Chinese and Japanese captions pack more meaning per glyph, so they get a
+    # smaller face and no spaces between words.
+    header = ASS_HEADER.format(
+        font=font_name,
+        size=62 if cjk else 78,
+        outline=6 if cjk else 5,
+        caption_margin=caption_margin_v,
+    )
+    out = [header]
     if title and duration_sec and duration_sec > 0:
         out.append(
             f"Dialogue: 1,{milliseconds_to_ass_time(0)},{milliseconds_to_ass_time(int(duration_sec * 1000))},"
             f"Title,,0,0,0,,{_ass_escape(title)}"
         )
+    separator = "" if cjk else " "
     # A caption that lives for 200ms is unreadable, so every line gets a floor
     # on screen. Held lines never run into the next one unless that gap is
     # itself longer than the floor.
@@ -590,7 +903,7 @@ def build_ass_content(lines: list[dict[str, Any]], font_name: str, title: str | 
             text_parts.append(
                 f"{{\\c&H00FFFFFF&\\t({delay},{delay + 60},\\c&H0000D7FF&)}}{line_word}"
             )
-        text = " ".join(text_parts)
+        text = separator.join(text_parts)
         out.append(
             f"Dialogue: 0,{milliseconds_to_ass_time(start)},{milliseconds_to_ass_time(end)},Default,,0,0,0,,{text}"
         )
@@ -612,7 +925,14 @@ def generate_ass_from_cut_audio(
     source_language: str | None = None
 
     if settings.groq_api_key and Path(audio_path).is_file():
-        result = transcribe_with_groq(audio_path, settings.groq_api_key, subtitle_language)
+        # Transcribe the language that is actually spoken; the subtitles are
+        # translated later. Sending the subtitle language here made Whisper
+        # translate, and translated prose cannot carry word timings.
+        result = transcribe_with_groq(
+            audio_path,
+            settings.groq_api_key,
+            (settings.subtitle_source_language or "").strip() or None,
+        )
         words = result["words"]
         source_language = result["language"]
         if words and is_word_coverage_too_low(words):
@@ -623,6 +943,8 @@ def generate_ass_from_cut_audio(
     if not words and fallback_transcript:
         all_words = extract_words_from_transcript(fallback_transcript)
         words = filter_and_offset_words(all_words, clip_start_ms, clip_end_ms)
+        if words:
+            source_language = detect_language(" ".join(str(w["text"]) for w in words[:80]))
 
     if rec := _timing_source_override():
         if rec == "transcript" and fallback_transcript:
@@ -630,9 +952,11 @@ def generate_ass_from_cut_audio(
             candidate = filter_and_offset_words(all_words, clip_start_ms, clip_end_ms)
             if candidate:
                 words = candidate
+                source_language = detect_language(" ".join(str(w["text"]) for w in words[:80]))
 
-    if words and settings.subtitle_ariaseta_editor:
-        words = refine_words_with_ariaseta(words, title)
+    if words:
+        # Spell-fix in the spoken language, then translate to what was asked.
+        words = adapt_words_to_language(words, source_language, subtitle_language, title)
 
     if not words:
         log.warning("no words available for ASS job %s", job_id)
@@ -641,7 +965,8 @@ def generate_ass_from_cut_audio(
     cleaned: list[dict[str, Any]] = []
     for word in words:
         raw_text = str(word["text"])
-        text = re.sub(r"[^\w\s]", "", raw_text).lower().strip()
+        text = re.sub(r"[^\w\s]", "", raw_text)
+        text = " ".join(text.split()).strip()
         if text:
             cleaned.append({
                 "text": text,
@@ -649,7 +974,7 @@ def generate_ass_from_cut_audio(
                 "end_ms": int(word["end_ms"]),
                 # real punctuation marks the end of a spoken sentence; caption
                 # lines should break there instead of every third word.
-                "break_after": raw_text.rstrip().endswith((".", "?", "!", ",")),
+                "break_after": endswith_sentence_punct(raw_text) or bool(word.get("break_after")),
             })
     if not cleaned:
         return None
@@ -666,8 +991,11 @@ def generate_ass_from_cut_audio(
     if not duration_sec and clip_end_ms > clip_start_ms:
         duration_sec = (clip_end_ms - clip_start_ms) / 1000
 
-    font_name = resolve_font_name()
-    content = build_ass_content(lines, font_name, title, duration_sec)
+    font_name = resolve_caption_font(resolve_font_name(), cleaned)
+    content = build_ass_content(
+        lines, font_name, title, duration_sec,
+        caption_margin_v=CAPTION_MARGIN_V if (content_type or "").lower() == "vlog" else 430,
+    )
 
     SUBTITLE_DIR.mkdir(parents=True, exist_ok=True)
     file_path = TEMP_DIR / f"clip_{job_id}.ass"
@@ -775,8 +1103,6 @@ def extract_subtitles_from_url(video_url: str, preferred_language: str | None = 
     token = abs(hash(video_url + (preferred_language or "")))
     prefix = f"subs_{token}"
     template = str(SUBTITLE_DIR / f"{prefix}_%(language)s.%(ext)s")
-    for stale in SUBTITLE_DIR.glob(f"{prefix}_*"):
-        stale.unlink(missing_ok=True)
     languages = ",".join(f"{code}.*" if code in ("en", "id") else code
                          for code in _subtitle_language_order(preferred_language))
     cmd = [
@@ -791,23 +1117,41 @@ def extract_subtitles_from_url(video_url: str, preferred_language: str | None = 
         # SRT keeps every cue of a 5h stream; the json3 variant YouTube serves
         # for long VODs covers only a fraction of the timeline.
         "--sub-format", "srt",
+        # YouTube rate-limits one translated track (429) while the rest are
+        # still served; without this the whole subtitle fetch fails over it.
+        "--ignore-errors",
         "--sub-langs", languages,
         "-o", template,
         "--no-playlist",
         video_url,
     ]
-    try:
-        run(cmd, timeout=240)
-    except subprocess.SubprocessError as exc:
-        log.error("subtitle extraction failed: %s", exc)
 
-    files = [f for f in SUBTITLE_DIR.glob(f"{prefix}_*.srt")]
-    files += [f for f in SUBTITLE_DIR.glob(f"{prefix}_*.vtt")]
-    files += [f for f in SUBTITLE_DIR.glob(f"{prefix}_*.json3")]
-    chosen = _pick_subtitle_file(files, preferred_language, prefix)
-    if chosen is None:
-        return None
-    content = chosen.read_text(encoding="utf-8", errors="replace")
-    for leftover in SUBTITLE_DIR.glob(f"{prefix}_*"):
-        leftover.unlink(missing_ok=True)
-    return content
+    last_error = "no subtitle files written"
+    for attempt in range(1, settings.ytdlp_subtitle_attempts + 1):
+        for stale in SUBTITLE_DIR.glob(f"{prefix}_*"):
+            stale.unlink(missing_ok=True)
+        try:
+            result = run(cmd, timeout=240)
+        except subprocess.SubprocessError as exc:
+            last_error = str(exc)
+            log.warning("subtitle extraction attempt %s failed: %s", attempt, last_error[:200])
+            continue
+
+        files = [f for f in SUBTITLE_DIR.glob(f"{prefix}_*.srt")]
+        files += [f for f in SUBTITLE_DIR.glob(f"{prefix}_*.vtt")]
+        files += [f for f in SUBTITLE_DIR.glob(f"{prefix}_*.json3")]
+        chosen = _pick_subtitle_file(files, preferred_language, prefix)
+        if chosen is not None:
+            content = chosen.read_text(encoding="utf-8", errors="replace")
+            for leftover in SUBTITLE_DIR.glob(f"{prefix}_*"):
+                leftover.unlink(missing_ok=True)
+            return content
+
+        output = (result.stderr or result.stdout or "").strip()
+        last_error = output.splitlines()[-1] if output else last_error
+        log.warning("subtitle extraction attempt %s/%s got no file: %s",
+                    attempt, settings.ytdlp_subtitle_attempts, last_error[:200])
+
+    log.error("subtitle extraction failed after %s attempts: %s",
+              settings.ytdlp_subtitle_attempts, last_error[:300])
+    return None

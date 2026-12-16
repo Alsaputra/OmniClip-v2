@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
+import time
 from dataclasses import dataclass
 from typing import Callable
 
@@ -16,6 +18,10 @@ log = logging.getLogger("omniclip.providers")
 
 class ProviderError(RuntimeError):
     pass
+
+
+class _BudgetExceeded(RuntimeError):
+    """Raised when a provider call outlives its wall-clock budget."""
 
 
 @dataclass
@@ -31,8 +37,87 @@ def _chat_endpoint(base_url: str) -> str:
     return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
 
+def _deadline_post(url: str, headers: dict, body: dict, budget: int, idle: int = 45) -> str:
+    """POST with a hard wall-clock budget and an idle guard.
+
+    httpx's read timeout resets on every received byte, so a provider that
+    trickles a few bytes forever never trips it: on 2026-12-15 an analyze call
+    sat 20 minutes in OpenRouter receiving 30-byte TLS fragments. Two limits
+    apply here: the whole call may not exceed ``budget`` seconds, and reading
+    may not stall for ``idle`` seconds. Both are checked around every socket
+    read rather than only between body chunks, because a chunk can take minutes
+    to arrive.
+    """
+    started = time.monotonic()
+    deadline = started + budget
+    last_data = started
+    response_holder: dict = {}
+
+    def on_tick() -> None:
+        now = time.monotonic()
+        if now > deadline:
+            raise _BudgetExceeded(f"response exceeded {budget}s budget")
+        if now - last_data > idle:
+            raise _BudgetExceeded(f"provider sent nothing for {idle}s")
+
+    class Watchdog(threading.Thread):
+        """Closes the socket when the budget runs out mid-read."""
+
+        def __init__(self, get_stream) -> None:
+            super().__init__(daemon=True)
+            self._get_stream = get_stream
+            self._stop = threading.Event()
+
+        def run(self) -> None:
+            while not self._stop.wait(0.5):
+                try:
+                    on_tick()
+                except _BudgetExceeded:
+                    stream = response_holder.get("stream")
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:  # noqa: BLE001 - closing is best effort
+                            pass
+                    return
+
+        def stop(self) -> None:
+            self._stop.set()
+
+    client = httpx.Client(timeout=httpx.Timeout(idle, connect=15), follow_redirects=True)
+    watchdog: Watchdog | None = None
+    try:
+        stream = client.stream("POST", url, headers=headers, json=body)
+        entered = stream.__enter__()
+        response_holder["stream"] = entered
+        watchdog = Watchdog(lambda: response_holder.get("stream"))
+        watchdog.start()
+        if entered.status_code >= 300:
+            entered.read()
+            raise ProviderError(f"HTTP {entered.status_code}: {entered.text[:200]}")
+        chunks: list[bytes] = []
+        for piece in entered.iter_bytes():
+            last_data = time.monotonic()
+            on_tick()
+            chunks.append(piece)
+        on_tick()
+        return b"".join(chunks).decode("utf-8", "replace")
+    except _BudgetExceeded as exc:
+        raise ProviderError(str(exc)) from exc
+    except httpx.HTTPError as exc:
+        # Once the watchdog closes the socket, httpx reports a read error
+        # rather than the budget exception; that is still a budget abort.
+        if time.monotonic() > deadline:
+            raise ProviderError(f"response exceeded {budget}s budget (socket closed)") from exc
+        raise ProviderError(str(exc)) from exc
+    finally:
+        if watchdog:
+            watchdog.stop()
+        client.close()
+
+
 def _post_openai_compatible(base_url: str, api_key: str, model: str, system_prompt: str,
-                            chunk: str, extras: dict | None = None, timeout: int = 300) -> str:
+                            chunk: str, extras: dict | None = None, timeout: int = 180) -> str:
     if not api_key:
         raise ProviderError(f"missing api key for {model}")
     body: dict = {
@@ -46,17 +131,15 @@ def _post_openai_compatible(base_url: str, api_key: str, model: str, system_prom
     if extras:
         body.update(extras)
     try:
-        response = httpx.post(
+        raw = _deadline_post(
             base_url,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json=body,
-            timeout=timeout,
+            {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            body,
+            timeout,
         )
     except httpx.HTTPError as exc:
         raise ProviderError(str(exc)) from exc
-    if response.status_code >= 300:
-        raise ProviderError(f"HTTP {response.status_code}: {response.text[:200]}")
-    return _extract_content(response.text)
+    return _extract_content(raw)
 
 
 def _extract_content(raw: str) -> str:
@@ -132,16 +215,16 @@ def call_gemini(system_prompt: str, chunk: str) -> str:
         "generationConfig": {"temperature": 0.4},
     }
     try:
-        response = httpx.post(url, params={"key": settings.gemini_api_key}, json=body, timeout=300)
+        # The key travels in a header, not a query string, so an error string
+        # logged by the chain cannot leak it.
+        raw = _deadline_post(url, {"x-goog-api-key": settings.gemini_api_key}, body, 180)
     except httpx.HTTPError as exc:
         raise ProviderError(str(exc)) from exc
-    if response.status_code >= 300:
-        raise ProviderError(f"HTTP {response.status_code}: {response.text[:200]}")
     try:
-        candidates = response.json()["candidates"]
-        parts = candidates[0]["content"]["parts"]
+        payload = json.loads(raw)
+        parts = payload["candidates"][0]["content"]["parts"]
         return "".join(part.get("text", "") for part in parts)
-    except (KeyError, IndexError) as exc:
+    except (ValueError, KeyError, IndexError) as exc:
         raise ProviderError(f"unexpected gemini shape: {exc}") from exc
 
 
@@ -149,6 +232,59 @@ def call_ariaseta(system_prompt: str, chunk: str) -> str:
     return _post_openai_compatible(
         _chat_endpoint(settings.ariaseta_base_url), settings.ariaseta_key, settings.ariaseta_model, system_prompt, chunk
     )
+
+
+def call_groq(system_prompt: str, chunk: str) -> str:
+    """Groq chat completions. JSON mode works here, unlike 9router.
+
+    The free tier allows 8000 tokens per minute. A chunk that trips the cap is
+    answered with 429 or 413 and the call retries once after the window resets;
+    without this the chain skipped straight to a slower provider. Groq's strict
+    JSON mode also rejects valid prose with ``400 json_validate_failed`` and an
+    empty generation, so that case is retried without ``response_format``.
+    """
+    body = {
+        "model": settings.groq_chat_model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": chunk},
+        ],
+        "temperature": 0.4,
+        "response_format": {"type": "json_object"},
+    }
+    last_error = ""
+    for attempt in (1, 2, 3):
+        try:
+            raw = _deadline_post(
+                _chat_endpoint(settings.groq_base_url),
+                {"Authorization": f"Bearer {settings.groq_api_key}", "Content-Type": "application/json"},
+                body,
+                180,
+            )
+            return _extract_content(raw)
+        except ProviderError as exc:
+            last_error = str(exc)
+            if "HTTP 413" in last_error or "HTTP 429" in last_error:
+                if attempt == 1:
+                    time.sleep(groq_cooldown_seconds_text(last_error))
+                continue
+            if "HTTP 400" in last_error and "json_validate_failed" in last_error:
+                body.pop("response_format", None)
+                continue
+            raise
+        except httpx.HTTPError as exc:
+            raise ProviderError(str(exc)) from exc
+    raise ProviderError(last_error)
+
+
+def groq_cooldown_seconds_text(error: str, default: int = 20) -> int:
+    match = re.search(r"try again in ([\d.]+)", error or "")
+    if match:
+        try:
+            return max(1, min(60, int(float(match.group(1))) + 1))
+        except ValueError:
+            pass
+    return default
 
 
 def call_tokenrouter(system_prompt: str, chunk: str) -> str:
@@ -208,9 +344,12 @@ def build_chain() -> list[Provider]:
         add("ariaseta", "Ariaseta", call_ariaseta, settings.ariaseta_key)
     elif primary == "gemini":
         add("gemini", "Gemini", call_gemini, settings.gemini_api_key)
+    elif primary == "groq":
+        add("groq", "Groq", call_groq, settings.groq_api_key)
     else:
         add("ninerouter", "9router", call_ninerouter, settings.ninerouter_key)
 
+    add("groq", "Groq (Fallback)", call_groq, settings.groq_api_key)
     add("xxnxrouter", "XXNX Router (Fallback)", call_xxnx, settings.xxnx_key)
     add("openrouter", "OpenRouter (Fallback)", call_openrouter, settings.openrouter_key)
     add("ariaseta", "Ariaseta (Fallback)", call_ariaseta, settings.ariaseta_key)

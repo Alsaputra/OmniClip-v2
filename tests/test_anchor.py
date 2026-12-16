@@ -58,3 +58,16 @@ def test_anchor_caps_long_windows():
     end = anchored["keep_segments"][-1]["end"]
     assert start == "00:00:10"
     assert end <= "00:00:40"
+
+
+def test_anchor_keeps_a_moment_longer_than_a_minute():
+    # A vlog story that needs 90 seconds must survive whole: the old 45s ceiling
+    # cut it at the halfway sentence and lost the payoff.
+    words = make_words([("intro", 0, 0.5), ("the", 10, 10.4), ("story", 11, 11.4),
+                        ("ends.", 100, 100.4)])
+    segment = {"judul_ide": "Story", "start_phrase": "the story", "end_phrase": "ends.",
+               "start_time": "00:00:10", "end_time": "00:01:40"}
+    anchored = anchor_segment(words, dict(segment))
+    assert anchored is not None
+    assert anchored["keep_segments"][0]["start"] == "00:00:10"
+    assert anchored["keep_segments"][-1]["end"] == "00:01:40"

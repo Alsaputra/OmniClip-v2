@@ -39,7 +39,14 @@ async def job_hunt(
     if chat_id:
         telegram.set_chat_id(chat_id)
 
-    return trends.hunt(keyword, mode, limit, options, dispatch=queue.dispatch_analyze_sync)
+    queued: list[tuple[str, str | None, str]] = []
+    picked = trends.hunt(
+        keyword, mode, limit, options,
+        dispatch=lambda url, cid, m: queued.append((url, cid, m)),
+    )
+    for url, cid, m in queued:
+        await queue.enqueue("job_analyze", video_url=url, chat_id=cid, content_type=m)
+    return picked
 
 
 async def cron_hunt(ctx: dict) -> list[dict]:

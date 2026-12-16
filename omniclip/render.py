@@ -32,7 +32,17 @@ def build_filter_complex(content_type: str, ass_path: str | None, aspect_ratio: 
                 f"force_original_aspect_ratio=increase,crop=1080:800[bot];[top][bot]vstack=inputs=2,setsar=1{out_label}"
             )
         elif kind == "vlog":
-            base = f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1{out_label}"
+            # Full-size video with blurred fill above and below. Captions sit in
+            # that blur band right under the footage (CAPTION_MARGIN_V in
+            # subtitles.py keeps them there). No opaque strip: the blur is the
+            # caption background, so it stays transparent to the footage.
+            base = (
+                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+                "crop=1080:1920,boxblur=40:2,eq=brightness=-0.12[bg];"
+                "[0:v]scale=1080:-2:force_original_aspect_ratio=decrease[fg];"
+                "[bg][fg]overlay=(W-w)/2:(H-h)/2-120,setsar=1"
+                f"{out_label}"
+            )
         else:
             base = (
                 "[0:v]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,boxblur=5:1,"
@@ -215,6 +225,49 @@ def compress_to_fit(input_path: Path, max_bytes: int, duration: float) -> Path |
     return output if output.is_file() and output.stat().st_size > 0 else None
 
 
+def _fetch_source(source: str, raw_path: Path, fast_seek: float,
+                  buffer_end: float) -> tuple[Path | None, bool]:
+    """Download the clip window, retrying the whole attempt when the proxy flips.
+
+    The WARP proxy on this host answers 502 on roughly two of five tries, and
+    yt-dlp gives up instead of restarting, so the retry has to live out here.
+    Returns the input file and whether a full download (no section seek) was used.
+    """
+    ffmpeg_location = str(Path(settings.ffmpeg_bin).parent) if "/" in settings.ffmpeg_bin else "ffmpeg"
+    section = f"*{fast_seek}-{buffer_end}"
+    base = [settings.ytdlp_bin, *ytdlp_proxy_args(), "--remote-components", "ejs:github",
+            "--force-ipv4", "--retries", "3", "--socket-timeout", "20",
+            "--ffmpeg-location", ffmpeg_location, "--force-overwrites"]
+    formats = ["bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+               "bestvideo+bestaudio/best"]
+    schedule = [(fmt, False) for _ in range(settings.ytdlp_download_attempts) for fmt in formats]
+    worst = ""
+
+    for index, (fmt, full) in enumerate(schedule, start=1):
+        raw_path.unlink(missing_ok=True)
+        cmd = [*base, "-f", fmt, "-o", str(raw_path)]
+        if not full:
+            cmd += ["--download-sections", section]
+        cmd.append(source)
+        result = run(cmd, timeout=1200, env=ffmpeg_proxy_env())
+        if result.returncode == 0 and raw_path.is_file() and raw_path.stat().st_size > 0:
+            log.info("source fetched on attempt %s with %s", index, fmt)
+            return raw_path, full
+        worst = (result.stderr or result.stdout or worst or "yt-dlp download failed")[-500:]
+        log.warning("source fetch attempt %s failed: %s", index,
+                    worst.strip().splitlines()[-1] if worst.strip() else "?")
+
+    # Last resort: one plain download without the section seek, cut later.
+    raw_path.unlink(missing_ok=True)
+    cmd = [*base, "-f", formats[0], "-o", str(raw_path), source]
+    result = run(cmd, timeout=1800, env=ffmpeg_proxy_env())
+    if result.returncode == 0 and raw_path.is_file() and raw_path.stat().st_size > 0:
+        log.info("source fetched with a full download")
+        return raw_path, True
+    worst = (result.stderr or result.stdout or worst or "yt-dlp download failed")[-500:]
+    raise RuntimeError(worst)
+
+
 def render_clip(job_id: int, chat_id: str | None = None) -> dict[str, Any] | None:
     job = db.get_video_job(job_id)
     if not job:
@@ -271,39 +324,8 @@ def render_clip(job_id: int, chat_id: str | None = None) -> dict[str, Any] | Non
             input_path = Path(source)
             accurate_offset = clip_start
         else:
-            full_download = False
-            raw_path.unlink(missing_ok=True)
-            cmd = [
-                settings.ytdlp_bin, *ytdlp_proxy_args(), "--remote-components", "ejs:github", "--force-ipv4", "--retries", "3", "--socket-timeout", "15",
-                "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
-                "--download-sections", f"*{fast_seek}-{buffer_end}",
-                "-o", str(raw_path),
-                "--ffmpeg-location", str(Path(settings.ffmpeg_bin).parent) if "/" in settings.ffmpeg_bin else "ffmpeg",
-                "--force-overwrites", source,
-            ]
-            result = run(cmd, timeout=1200, env=ffmpeg_proxy_env())
-            if result.returncode != 0:
-                retry = [c if c != "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-                         else "bestvideo+bestaudio/best" for c in cmd]
-                result = run(retry, timeout=1200, env=ffmpeg_proxy_env())
-            if result.returncode != 0:
-                # Some CDN nodes 403 ffmpeg's ranged fetch; retry as a plain
-                # download and cut the section locally afterwards.
-                full = [
-                    settings.ytdlp_bin, *ytdlp_proxy_args(), "--remote-components", "ejs:github", "--force-ipv4", "--retries", "3",
-                    "--socket-timeout", "20",
-                    "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
-                    "-o", str(raw_path),
-                    "--ffmpeg-location",
-                    str(Path(settings.ffmpeg_bin).parent) if "/" in settings.ffmpeg_bin else "ffmpeg",
-                    "--force-overwrites", source,
-                ]
-                result = run(full, timeout=1800, env=ffmpeg_proxy_env())
-                if result.returncode != 0:
-                    raise RuntimeError((result.stderr or result.stdout or "yt-dlp download failed")[-500:])
-                full_download = True
-            input_path = raw_path if raw_path.is_file() else next(CLIPS_DIR.glob(f"temp_raw_{job_id}.*"), None)
-            if full_download and input_path is not None:
+            input_path, full_download = _fetch_source(source, raw_path, fast_seek, buffer_end)
+            if full_download:
                 accurate_offset = clip_start
         if not input_path or not input_path.is_file():
             raise RuntimeError(f"File video mentah tidak ditemukan untuk job {job_id}")

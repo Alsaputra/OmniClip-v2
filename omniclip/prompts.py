@@ -26,7 +26,7 @@ Prioritaskan 100% momen SAAT BERMAIN GAME (in-game action):
 - 🎙️ Reaksi Streamer Dipicu Gameplay: Reaksi emosional vokal (teriakan panik/hype, tawa meledak, kaget, melongo) yang MURNI dipicu langsung oleh aksi kejadian di dalam game.
 
 KRITERIA WAJIB MOMEN GAMING:
-- Durasi padat 15–45 detik.
+- Durasi padat 15–180 detik; pakai durasi terpendek yang menuntaskan momennya.
 - Hype & Clutch / Fail Lucu / Reaksi Kaget / Trash Talk kocak saat bermain.
 - Stand-Alone: Penonton langsung paham aturan dan situasi pertarungan game dalam 3 detik pertama tanpa perlu menonton 4 jam gameplay aslinya.
 - Zero Idle: Tidak boleh ada momen lobi, antrean, atau jalan-jalan santai tanpa musuh/aksi.
@@ -38,6 +38,7 @@ Hitung skor_hook (1-100) menggunakan prinsip matematis 'weakest-link weighting' 
 
 ATURAN PEMOTONGAN KALIMAT (SANGAT KETAT):
 DILARANG memotong di tengah kalimat. Klip WAJIB dimulai dari awal kalimat utuh dan diakhiri setelah pembicara menyelesaikan poin/kalimatnya (dilarang berakhir pada kata gantung seperti 'seperti', 'adalah', 'karena', 'yang', 'dan', 'tapi', 'untuk').
+Bila momen yang utuh butuh lebih dari 60 detik, ambil apa adanya sampai kalimatnya selesai. Kalimat tuntas lebih penting daripada durasi pendek.
 
 PANDUAN PACKAGING & EVALUASI GAMEPLAY (STANDAR TINGGI):
 - "kategori_emosi": Label emosi gameplay ("Hype", "Clutch", "Lucu", "Kaget", "Epic", "Fail", atau "Banter").
@@ -106,13 +107,13 @@ ROLE_TRENDING = (
     "dari video trending YouTube (edukasi, hiburan, fakta unik, berita, dan sains populer)."
 )
 
-CRITERIA_VLOG = """KRITERIA MOMEN VLOG & STORYTELLING (DURASI 20–50 DETIK):
+CRITERIA_VLOG = """KRITERIA MOMEN VLOG & STORYTELLING (DURASI 20–180 DETIK):
 Cari momen personal yang menarik dan memiliki daya tarik naratif kuat:
-- 📖 Storytelling Singkat: Cerita pengalaman unik, curhat menarik, atau fakta tak terduga yang tuntas dalam satu klip.
+- 📖 Storytelling Singkat: Cerita pengalaman unik, curhat menarik, atau fakta tak terduga yang tuntas dalam satu klip. Jangan potong cerita yang butuh waktu lebih panjang; biarkan tuntas daripada kehilangan punchline.
 - 😲 Reaksi Spontan & Tak Terduga: Respon asli terhadap kejadian di sekitar, interaksi unik dengan orang asing atau lingkungan baru.
 - 🌪️ Kejadian Chaotic / Seru: Momen seru, kepanikan lucu, keapesan kocak, atau kejadian di luar rencana yang berdiri sendiri."""
 
-CRITERIA_TRENDING = """KRITERIA MOMEN VIDEO TRENDING YOUTUBE (DURASI 20–55 DETIK):
+CRITERIA_TRENDING = """KRITERIA MOMEN VIDEO TRENDING YOUTUBE (DURASI 20–180 DETIK):
 Cari segmen video yang paling viral, menarik, dan memiliki retensi penonton maksimal:
 - 💡 Fakta Menarik & Insight Berbobot: Momen penjelasan fakta mengejutkan, sains populer, fenomena viral, atau edukasi praktis yang memicu rasa kagum atau 'mind-blown'.
 - 😲 Reaksi & Momen Dramatis/Spontan: Momen klimaks emosional, pengakuan mengejutkan, adu argumen seru, atau kejadian lucu/spontan.
@@ -145,6 +146,7 @@ Skor >= 85 HANYA diberikan jika kelima unsur hook (Specificity, Address, Stakes,
 
 ATURAN PEMOTONGAN KALIMAT (SANGAT KETAT):
 DILARANG memotong di tengah kalimat. Klip WAJIB dimulai dari awal kalimat utuh dan diakhiri setelah pembicara menyelesaikan poin/kalimatnya (dilarang berakhir pada kata gantung seperti 'seperti', 'adalah', 'karena', 'yang', 'dan', 'tapi', 'untuk').
+Bila momen yang utuh butuh lebih dari 60 detik, ambil apa adanya sampai kalimatnya selesai. Kalimat tuntas lebih penting daripada durasi pendek.
 
 PANDUAN PACKAGING & EVALUASI HOOK 5-DIMENSI:
 - "kategori_emosi": Label emosi klip ("Lucu", "Haru", "Inspiratif", "Mengejutkan", "Edukasi", atau "Debat").
@@ -165,7 +167,7 @@ PANDUAN PACKAGING & EVALUASI HOOK 5-DIMENSI:
   * turn_and_loop: Apakah ada plot twist / fakta kontraintuitif dan kalimat akhir menyambung kembali ke awal?
   * kelemahan_utama: Sebutkan elemen mana yang paling lemah untuk diperbaiki beserta alasannya.
 - "hook_v2_segments": Tentukan 1-3 cuplikan teaser ultra-pendek (durasi 1-2 detik per cuplikan) dari punchline paling mengejutkan sebagai teaser pembuka.
-- "keep_segments": Tentukan rentang segmen isi video utama yang dipertahankan dengan MEMBUANG jeda hening dan obrolan berputar-putar.
+- "keep_segments": Tentukan rentang segmen isi video utama yang dipertahankan dengan MEMBUANG jeda hening dan obrolan berputar-putar. Jangan memotong cerita atau aksi yang belum tuntas hanya karena durasinya lewat 60 detik.
 
 Kembalikan respons HANYA dalam format JSON Array berikut tanpa markdown pembungkus:
 [

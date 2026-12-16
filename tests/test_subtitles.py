@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from omniclip.subtitles import (
+    CAPTION_MARGIN_V,
     build_ass_content,
     cue_text_to_words,
     extract_words_from_transcript,
@@ -66,11 +67,27 @@ def test_group_words_and_ass_output(tmp_path) -> None:
     ass = build_ass_content(lines, "DejaVu Sans", "Judul Klip", 5.0)
     assert "[Script Info]" in ass
     assert "Dialogue: 1," in ass
+    # Judul pakai kotak oranye (BorderStyle 3) dengan teks hitam.
+    assert "Style: Title,DejaVu Sans,64,&H00000000,&H0000D7FF,&H0000A5FF," in ass
+    assert ",3,16,0,8," in ass
     assert ass.count("Dialogue: 0,") == len(lines)
     assert "KATA0" in ass
 
 
-def test_cue_word_duration_is_capped_to_a_plausible_word() -> None:
+def test_vlog_captions_sit_under_the_footage() -> None:
+    # Full-size footage ends near y=1144; a caption margin of 560 from the
+    # bottom keeps a two-line block in the blur band right below it.
+    assert CAPTION_MARGIN_V == 560
+    lines = group_words_into_dialogue_lines(_words(4))
+    ass = build_ass_content(lines, "DejaVu Sans", "Judul", 3.0,
+                            caption_margin_v=CAPTION_MARGIN_V)
+    style = next(line for line in ass.splitlines() if line.startswith("Style: Default"))
+    fields = style.split(",")
+    # MarginL, MarginR, MarginV, Encoding: 22 fields total. A wrong field count
+    # squeezed captions into a column and pushed them off-centre.
+    assert len(fields) == 23, fields
+    assert fields[19:] == ["110", "110", str(CAPTION_MARGIN_V), "1"], fields[19:]
+    assert fields[18] == "2", fields[18]
     # A one-word cue often claims six seconds while the next cue already holds
     # the following sentence; the word must not be stretched over the whole cue.
     words = cue_text_to_words({"text": "man.", "start_ms": 1000, "end_ms": 7400})
