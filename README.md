@@ -468,7 +468,10 @@ curl -X POST http://127.0.0.1:9120/api/process-video \
    Telegram dan menghilangkan seluruh batch tombol.
 5. **Render.** ffmpeg memotong rentang, menyusun layout 9:16, membakar ASS,
    dan mengompres bila melebihi batas Telegram. Unduhan sumber diulang dari
-   awal bila proxy membalas 502.
+   awal bila proxy membalas 502, dan jendela klip diunduh per 60 detik lalu
+   disambung tanpa encode ulang: pada live VOD panjang, unduhan section
+   tunggal mengembalikan video penuh tetapi audio berhenti di sekitar 100
+   detik. Klip dengan audio lebih pendek dari video ditolak, bukan dikirim.
 6. **Kirim.** Klip dikirim ke chat; file besar diunggah ke Google Drive bila
    dikonfigurasi. Semua panggilan Bot API memakai transport IPv4 karena
    `api.telegram.org` punya AAAA record yang tidak terjangkau dari sebagian VPS,
@@ -481,8 +484,11 @@ Detail subtitle:
 - Dua baris hanya digabung kalau jeda antar-fragmen di bawah 600 ms.
 - Setiap baris minimal tampil 700 ms dan tidak pernah melewati awal baris
   berikutnya.
-- Durasi kata dibagi menurut panjang kata (jadi "remember" dapat waktu lebih
-  banyak dari "a"), dibatasi ±75 ms/karakter.
+- Panjang tiap kata mengikuti panjang kata itu sendiri (±75 ms/karakter) di
+  dalam rentang yang benar-benar bersuara. Kalau bahasa target berbeda,
+  terjemahan tidak dibagi rata: jumlah kata terjemahan dibagi ke potongan
+  kalimat yang ada suaranya menurut durasi potongan, jadi jeda tetap sunyi dan
+  kata tidak mendahului pengucapan.
 - Warna per kata: putih → kuning lewat `\t(delay,delay+60,\c&H0000D7FF&)`.
 - Bahasa: bila bahasa target berbeda dari bahasa yang diucapkan, tiap kalimat
   diterjemahkan lewat model teks Groq, lalu kata hasil terjemahan disebar ke
@@ -552,6 +558,13 @@ cue YouTube yang durasinya tidak akurat, dan log bisa menampilkan
 `whisper coverage too low`. Pastikan juga `SUBTITLE_SOURCE_LANGUAGE` kosong atau
 berisi bahasa yang benar-benar diucapkan; mengisinya dengan bahasa subtitle
 membuat Whisper menerjemahkan, bukan mentranskripsi.
+
+**Caption berhenti di tengah klip, sisa video sunyi**
+Unduhan section yt-dlp pada live VOD panjang bisa mengembalikan video penuh
+dengan audio yang berhenti di sekitar 100 detik. Render sekarang mengunduh
+jendela klip per 60 detik, menyambungnya, dan menolak file yang audionya lebih
+pendek dari videonya (`render audio is …s but video is …s`). Kalau pesan itu
+muncul, cek `YTDLP_PROXY`/cookie: file sumbernya memang datang tidak lengkap.
 
 **Klip kosong / "tidak bisa dipetakan ke transkrip"**
 AI mengembalikan frasa yang tidak ada di transkrip. Naikkan kualitas model

@@ -37,8 +37,53 @@ def test_spread_translation_stays_inside_the_sentence_window():
     assert out[0]["start_ms"] == 1000
     assert out[-1]["end_ms"] == 3000
     assert all(a["start_ms"] <= b["start_ms"] for a, b in zip(out, out[1:]))
-    # longer words get a longer slice, so the caption tracks the voice
-    assert (out[1]["end_ms"] - out[1]["start_ms"]) > (out[0]["end_ms"] - out[0]["start_ms"])
+    # The window is used evenly, so no word swallows another's slice.
+    assert all(a["end_ms"] <= b["end_ms"] + 1 for a, b in zip(out, out[1:]))
+
+
+def test_spread_translation_follows_the_spoken_word_timing():
+    """Equal slices ignored how the sentence was delivered."""
+    source = [
+        {"text": "dan", "start_ms": 0, "end_ms": 120},
+        {"text": "kemudian", "start_ms": 120, "end_ms": 260},
+        {"text": "dia", "start_ms": 260, "end_ms": 380},
+        {"text": "berhenti", "start_ms": 3000, "end_ms": 3400},
+    ]
+    out = subtitles._spread_translation(
+        ["and", "then", "he", "stops"], 0, 3400, source_words=source)
+    # The 2.6s pause stays silent: no translated word is left holding the
+    # screen while nobody speaks, so the highlight cannot run ahead of the
+    # voice across the gap.
+    for word in out[:2]:
+        assert word["end_ms"] <= 380, out
+    for word in out[2:]:
+        assert word["start_ms"] >= 3000, out
+    assert out[-1]["end_ms"] == 3400
+
+
+def test_hallucinated_transcription_is_rejected():
+    loop = []
+    for offset in (0, 30000, 60000, 90000):
+        loop.append({"text": "KAMU", "start_ms": offset, "end_ms": offset + 320})
+        loop.append({"text": "MENINGGAL", "start_ms": offset + 320, "end_ms": offset + 360})
+    assert subtitles.is_hallucinated_transcription(loop)
+
+    honest = [
+        {"text": "nah", "start_ms": 0, "end_ms": 200},
+        {"text": "baru", "start_ms": 200, "end_ms": 450},
+        {"text": "live", "start_ms": 450, "end_ms": 900},
+        {"text": "oke", "start_ms": 1000, "end_ms": 1200},
+        {"text": "kita", "start_ms": 1200, "end_ms": 1500},
+        {"text": "mulai", "start_ms": 1500, "end_ms": 1900},
+    ]
+    assert not subtitles.is_hallucinated_transcription(honest)
+
+
+def test_language_names_compare_equal_to_codes():
+    assert subtitles.language_code("Indonesian") == "id"
+    assert subtitles.language_code("chinese") == "zh"
+    assert subtitles.language_code("id-ID") == "id"
+    assert subtitles.language_code("auto") is None
 
 
 def test_transcribe_does_not_force_the_subtitle_language(monkeypatch, tmp_path):
@@ -174,6 +219,36 @@ def test_caption_font_switches_for_cjk_only():
     cjk = [{"text": "喉嚨", "start_ms": 0, "end_ms": 100}]
     assert subtitles.resolve_caption_font("Montserrat", latin) == "Montserrat"
     assert subtitles.resolve_caption_font("Montserrat", cjk) != "Montserrat"
+
+
+def test_backwards_word_timings_are_repaired():
+    """Whisper emitted PES at 6000ms then ANJUR at 5520ms on a real clip."""
+    words = [
+        {"text": "LEWAT", "start_ms": 5940, "end_ms": 6000},
+        {"text": "PES", "start_ms": 6000, "end_ms": 6480},
+        {"text": "ANJUR", "start_ms": 5520, "end_ms": 6480},
+        {"text": "PERTESAN", "start_ms": 6480, "end_ms": 6960},
+    ]
+    fixed = subtitles.repair_word_timings(words)
+    # Text order is what the viewer reads; it must survive the repair.
+    assert [w["text"] for w in fixed] == ["LEWAT", "PES", "ANJUR", "PERTESAN"]
+    starts = [w["start_ms"] for w in fixed]
+    assert starts == sorted(starts)
+    # No word is still on screen when the next one is being spoken, so two
+    # highlights can never fire 20ms apart.
+    for earlier, later in zip(fixed, fixed[1:]):
+        assert earlier["end_ms"] <= later["start_ms"] + 1, (earlier, later)
+    assert all(word["end_ms"] > word["start_ms"] for word in fixed)
+    # The overlapping pair shares one window instead of one stealing it all.
+    assert fixed[1]["start_ms"] >= 6000
+    assert fixed[2]["end_ms"] <= 6480
+
+
+def test_repair_keeps_words_inside_the_voice_they_were_given():
+    words = [{"text": f"w{i}", "start_ms": 1000 + i * 200, "end_ms": 1200 + i * 200} for i in range(5)]
+    fixed = subtitles.repair_word_timings(words)
+    assert [w["start_ms"] for w in fixed] == [1000, 1200, 1400, 1600, 1800]
+    assert all(w["end_ms"] - w["start_ms"] >= 40 for w in fixed)
 
 
 def test_groq_follows_the_primary_provider(monkeypatch):

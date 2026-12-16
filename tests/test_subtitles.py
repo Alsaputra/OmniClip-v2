@@ -121,6 +121,33 @@ def test_ass_colour_change_is_animated_per_word() -> None:
     ass = build_ass_content(group_words_into_dialogue_lines(words), "DejaVu Sans", None, 2.0)
     row = [line for line in ass.splitlines() if line.startswith("Dialogue: 0,")][0]
     assert row.count("\\t(") == 3
-    assert "\\t(0,60," in row
-    assert "\\t(1000,1060," in row
+    assert "\\t(0,40," in row
+    assert "\\t(1000,1040," in row
+
+
+def test_stored_json_transcript_keeps_its_words() -> None:
+    # The worker stores {"words": [...]}; parsing it as json3 silently dropped
+    # every timing and the clip rendered without any caption.
+    payload = '{"words": [{"text": "halo", "start_ms": 0, "end_ms": 400}], "language": "id"}'
+    words = extract_words_from_transcript(payload)
+    assert words == [{"text": "halo", "start_ms": 0, "end_ms": 400}]
+
+
+def test_last_word_highlight_is_not_cut_off() -> None:
+    # A word that starts just before the row ends must still get a visible
+    # flip; clamping the row end to the next line used to swallow it.
+    words = [
+        {"text": "satu", "start_ms": 0, "end_ms": 300},
+        {"text": "dua", "start_ms": 300, "end_ms": 500},
+        {"text": "tiga", "start_ms": 1240, "end_ms": 1300},
+    ]
+    lines = [{"words": words}, {"words": [{"text": "empat", "start_ms": 1400, "end_ms": 1800}]}]
+    ass = build_ass_content(lines, "DejaVu Sans", None, 2.0)
+    row = [line for line in ass.splitlines() if line.startswith("Dialogue: 0,")][0]
+    start = row.split(",")[1]
+    end = row.split(",")[2]
+    assert start == "0:00:00.00"
+    # Ends after the flip at 1240ms but before the next row at 1400ms.
+    assert end == "0:00:01.36", end
+    assert "\\t(1240,1280," in row
 

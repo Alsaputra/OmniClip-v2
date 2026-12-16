@@ -162,13 +162,17 @@ def extract_words_from_transcript(transcript: Any) -> list[dict[str, Any]]:
         stripped = transcript.strip()
         if not stripped:
             return []
-        if stripped.startswith("{"):
+        if stripped.startswith("{") or stripped.startswith("["):
+            # The worker stores ``{"words": [...]}`` in this column, so a
+            # payload starting with "{" is not necessarily json3. Parsing the
+            # JSON and letting the branches below decide kept those timings
+            # alive; before this, every stored fallback transcript read as
+            # "no words" and the clip rendered without captions.
             try:
-                import json
-
-                return parse_json3_words(json.loads(stripped))
-            except (json.JSONDecodeError, TypeError):
+                decoded = json.loads(stripped)
+            except (json.JSONDecodeError, TypeError, ValueError):
                 return []
+            return extract_words_from_transcript(decoded)
         return parse_vtt_or_srt_words(stripped)
     if isinstance(transcript, list):
         out = []
@@ -346,6 +350,30 @@ def is_word_coverage_too_low(words: list[dict[str, Any]]) -> bool:
     return covered / total_ms < 0.15
 
 
+def is_hallucinated_transcription(words: list[dict[str, Any]]) -> bool:
+    """Detect the repetition loops Whisper falls into on music and silence.
+
+    With no clear speech, Whisper loops one phrase at a fixed interval — job 58
+    produced "KAMU MENINGGAL" every 30 seconds for two minutes of audio. The
+    words look confident and evenly spaced, so coverage checks pass, but the
+    captions are pure invention that stop matching the voice.
+    """
+    if not words:
+        return True
+    texts = [clean_subtitle_text(str(w.get("text") or "")).lower().strip() for w in words]
+    texts = [text for text in texts if text]
+    if not texts:
+        return True
+    unique = len(set(texts))
+    if len(texts) >= 8 and unique / len(texts) < 0.34:
+        return True
+    if len(texts) < 6:
+        return False
+    # The same handful of words repeated a long way apart, word for word.
+    repeated = len(texts) - unique
+    return repeated >= 4 and unique <= 3
+
+
 CJK_PATTERN = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
 ID_STOPWORDS = {"yang", "dan", "itu", "aku", "saya", "kamu", "tidak", "untuk", "dengan", "ini", "apa", "bisa"}
 EN_STOPWORDS = {"the", "and", "you", "that", "this", "what", "with", "have", "not", "for", "are", "was"}
@@ -400,7 +428,7 @@ def detect_language(text: str) -> str | None:
 
 
 def transcribe_with_groq(audio_path: str | Path, api_key: str, language: str | None = None,
-                         prompt_hint: str | None = None) -> dict[str, Any]:
+                         prompt_hint: str | None = None, temperature: float = 0.0) -> dict[str, Any]:
     path = Path(audio_path)
     if not path.is_file() or path.stat().st_size == 0:
         return {"words": [], "language": None}
@@ -408,6 +436,9 @@ def transcribe_with_groq(audio_path: str | Path, api_key: str, language: str | N
         "model": settings.groq_model,
         "response_format": "verbose_json",
         "timestamp_granularities[]": "word",
+        # Greedy decoding. With the default sampling, the same clip could
+        # transcribe correctly once and loop a single phrase the next time.
+        "temperature": f"{max(0.0, float(temperature)):.1f}",
     }
     # ``language`` must be the language actually spoken. Passing the subtitle
     # language here made Whisper translate the audio (a Chinese podcast became
@@ -467,6 +498,25 @@ LANGUAGE_NAMES = {
 def language_name(code: str | None) -> str:
     base = (code or "").strip().lower().split("-")[0]
     return LANGUAGE_NAMES.get(base, "the spoken language")
+
+
+def language_code(value: str | None) -> str | None:
+    """Normalise what Whisper reports into a two-letter code.
+
+    Groq answers with names (``"Indonesian"``, ``"chinese"``), while the rest of
+    the pipeline speaks codes. Comparing the two made same-language clips take
+    the translation path and re-time captions for no reason.
+    """
+    sample = (value or "").strip().lower().replace("_", "-")
+    if not sample or sample in {"auto", "multi"}:
+        return None
+    base = sample.split("-")[0]
+    for code, name in LANGUAGE_NAMES.items():
+        if base == name.lower():
+            return code
+    if len(base) in (2, 3) and base.isalpha():
+        return base
+    return None
 
 
 def _groq_chat(system_prompt: str, user_prompt: str, timeout: int = 90,
@@ -620,24 +670,105 @@ def split_into_sentences(words: list[dict[str, Any]], max_chars: int = TRANSLATI
     return groups
 
 
+def _spoken_timeline(source_words: list[dict[str, Any]] | None,
+                     start_ms: int, end_ms: int) -> list[tuple[int, int]]:
+    """The stretches of a sentence that actually carry speech, in order.
+
+    Silent gaps are dropped on purpose: a caption that keeps a word on screen
+    through a three-second pause looks stuck, and the word that follows it then
+    appears while the speaker is still quiet.
+    """
+    timeline: list[tuple[int, int]] = []
+    for word in source_words or []:
+        word_start = min(max(int(word.get("start_ms", start_ms)), start_ms), end_ms)
+        word_end = min(max(int(word.get("end_ms", word_start)), word_start), end_ms)
+        word_end = max(word_end, word_start + 60)
+        if timeline and word_start <= timeline[-1][1] + 40:
+            timeline[-1] = (timeline[-1][0], max(timeline[-1][1], word_end))
+        else:
+            timeline.append((word_start, word_end))
+    return timeline
+
+
 def _spread_translation(tokens: list[str], start_ms: int, end_ms: int,
-                        sentence_end: bool = False) -> list[dict[str, Any]]:
-    """Give each translated word a slice of the original sentence window."""
-    span = max(int(end_ms) - int(start_ms), 200)
-    weights = [max(2, len(token) + 1) for token in tokens]
-    total = sum(weights) or 1
+                        sentence_end: bool = False,
+                        source_words: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Give each translated word a slice of the original sentence window.
+
+    A translation rarely has the same word count as the source, so cutting the
+    window into equal (or length-weighted) pieces ignored how the sentence was
+    delivered: "and then he" spoken in 200ms landed on top of the pause after
+    it, and the caption ran ahead of the voice. The translated tokens are
+    mapped onto the stretches the sentence actually occupies instead, so fast
+    passages stay fast and pauses stay silent.
+    """
+    tokens = [token for token in tokens if str(token).strip()]
+    start_ms, end_ms = int(start_ms), int(end_ms)
+    if not tokens:
+        return []
+
+    timeline = _spoken_timeline(source_words, start_ms, end_ms)
+    if timeline:
+        durations = [end - begin for begin, end in timeline]
+        span_ms = sum(durations) or 1
+        count = len(tokens)
+        # Translators change the word count, so whole words are divided between
+        # the stretches the speaker is audible in, in proportion to how long
+        # each lasts. A token may then never wait out a pause: it finishes with
+        # the stretch it belongs to and the next one starts where the voice
+        # resumes, which is what made captions run ahead of the audio.
+        quotas = [round(count * duration / span_ms) for duration in durations]
+        missing = count - sum(quotas)
+        if missing > 0:
+            order = sorted(range(len(quotas)), key=lambda i: durations[i], reverse=True)
+            for index in order[:missing]:
+                quotas[index] += 1
+        elif missing < 0:
+            order = sorted(range(len(quotas)), key=lambda i: durations[i])
+            for index in order[:-missing]:
+                quotas[index] -= 1
+        shares = [max(2, len(token) + 1) for token in tokens]
+        times: list[tuple[float, float]] = []
+        position = 0
+        for (begin, end), quota in zip(timeline, quotas):
+            if quota <= 0:
+                continue
+            weights = shares[position:position + quota]
+            total = sum(weights) or 1
+            elapsed = 0
+            for weight in weights:
+                times.append((
+                    begin + (end - begin) * elapsed / total,
+                    begin + (end - begin) * (elapsed + weight) / total,
+                ))
+                elapsed += weight
+            position += quota
+        while position < len(tokens):
+            times.append((float(timeline[-1][1] - 60), float(timeline[-1][1])))
+            position += 1
+    else:
+        span = max(end_ms - start_ms, 200)
+        weights = [max(2, len(token) + 1) for token in tokens]
+        total = sum(weights) or 1
+        elapsed = 0
+        times = []
+        for weight in weights:
+            times.append((
+                start_ms + span * elapsed / total,
+                start_ms + span * (elapsed + weight) / total,
+            ))
+            elapsed += weight
+
     out: list[dict[str, Any]] = []
-    elapsed = 0
-    for position, (token, weight) in enumerate(zip(tokens, weights)):
+    for position, (token, (word_start, word_end)) in enumerate(zip(tokens, times)):
         entry = {
             "text": token,
-            "start_ms": int(start_ms) + int(span * elapsed / total),
-            "end_ms": int(start_ms) + int(span * (elapsed + weight) / total),
+            "start_ms": int(round(word_start)),
+            "end_ms": int(round(max(word_end, word_start + 60))),
         }
         if sentence_end and position == len(tokens) - 1:
             entry["break_after"] = True
         out.append(entry)
-        elapsed += weight
     return out
 
 
@@ -709,6 +840,7 @@ def translate_words_with_groq(words: list[dict[str, Any]], target_language: str,
             int(sentence[0]["start_ms"]),
             int(sentence[-1]["end_ms"]),
             sentence_end=endswith_sentence_punct(sentence[-1]["text"]),
+            source_words=sentence,
         ))
     if missing == len(sentences):
         return None
@@ -729,7 +861,7 @@ def adapt_words_to_language(words: list[dict[str, Any]], source_language: str | 
         return refine_words_with_groq(items, title, language)
 
     target = (target_language or "").strip().lower().split("-")[0]
-    source = (source_language or "").strip().lower().split("-")[0]
+    source = language_code(source_language)
     if not target or target == "auto":
         return polish(words, source or None)
     if source and source == target:
@@ -879,20 +1011,22 @@ def build_ass_content(lines: list[dict[str, Any]], font_name: str, title: str | 
         )
     separator = "" if cjk else " "
     # A caption that lives for 200ms is unreadable, so every line gets a floor
-    # on screen. Held lines never run into the next one unless that gap is
-    # itself longer than the floor.
+    # on screen. Held lines never run into the next one, but the floor must not
+    # eat the last word: the highlight of a word starting 90ms before the line
+    # ends used to be cut off before it could flip.
     min_visible_ms = 700
-    next_starts = [int(line["words"][0]["start_ms"]) for line in lines if line.get("words")]
+    word_visible_ms = 120
     for index, line in enumerate(lines):
         words = line["words"]
         if not words:
             continue
         start = int(words[0]["start_ms"])
         end = max(int(words[-1]["end_ms"]) + 60, start + min_visible_ms)
-        if index + 1 < len(next_starts):
-            following = next_starts[index + 1]
+        following_line = lines[index + 1] if index + 1 < len(lines) else None
+        if following_line and following_line.get("words"):
+            following = int(following_line["words"][0]["start_ms"])
             if following > start:
-                end = min(end, following)
+                end = min(max(end, int(words[-1]["start_ms"]) + word_visible_ms), following)
         # Every word starts white and flips to yellow the moment it is spoken.
         # A single static highlight on the last word read as "no animation" and
         # made long lines impossible to follow.
@@ -901,7 +1035,7 @@ def build_ass_content(lines: list[dict[str, Any]], font_name: str, title: str | 
             delay = max(0, int(word["start_ms"]) - start)
             line_word = _ass_escape(str(word['text']).upper())
             text_parts.append(
-                f"{{\\c&H00FFFFFF&\\t({delay},{delay + 60},\\c&H0000D7FF&)}}{line_word}"
+                f"{{\\c&H00FFFFFF&\\t({delay},{delay + 40},\\c&H0000D7FF&)}}{line_word}"
             )
         text = separator.join(text_parts)
         out.append(
@@ -921,24 +1055,45 @@ def generate_ass_from_cut_audio(
     content_type: str = "podcast",
     subtitle_language: str = "id",
 ) -> str | None:
+    def transcribe(language: str | None) -> dict[str, Any]:
+        return transcribe_with_groq(audio_path, settings.groq_api_key, language)
+
+    def usable(result: dict[str, Any]) -> bool:
+        return bool(result["words"]) and not is_hallucinated_transcription(result["words"])
+
+    def quality(result: dict[str, Any]) -> float:
+        words = result["words"]
+        if not words:
+            return 0.0
+        span = max(1, int(words[-1]["end_ms"]) - int(words[0]["start_ms"]))
+        covered = sum(max(0, int(w["end_ms"]) - int(w["start_ms"])) for w in words)
+        return covered / span
+
     words: list[dict[str, Any]] = []
     source_language: str | None = None
+    audio_ready = bool(settings.groq_api_key) and Path(audio_path).is_file()
 
-    if settings.groq_api_key and Path(audio_path).is_file():
+    requested_language = (settings.subtitle_source_language or "").strip() or None
+    if audio_ready:
         # Transcribe the language that is actually spoken; the subtitles are
         # translated later. Sending the subtitle language here made Whisper
         # translate, and translated prose cannot carry word timings.
-        result = transcribe_with_groq(
-            audio_path,
-            settings.groq_api_key,
-            (settings.subtitle_source_language or "").strip() or None,
-        )
-        words = result["words"]
-        source_language = result["language"]
-        if words and is_word_coverage_too_low(words):
-            log.warning("whisper coverage too low for job %s, discarding", job_id)
-            words = []
-            source_language = None
+        result = transcribe(requested_language)
+        # Left on auto-detect, Whisper sometimes loops one phrase and invents
+        # timings that drift from the audio. When that is caught, the clip's own
+        # caption language is a safe second guess before giving up. Silence is
+        # not a wrong guess, so an empty result is never retried.
+        if result["words"] and not usable(result) and requested_language is None:
+            hint = (subtitle_language or "").strip()
+            if hint and hint not in {"auto", "multi"}:
+                retry = transcribe(hint)
+                if usable(retry) and quality(retry) > quality(result):
+                    log.info("whisper auto-detect looked wrong for job %s, retried with %s", job_id, hint)
+                    result = retry
+        words = result["words"] if usable(result) else []
+        source_language = language_code(result["language"]) if words else None
+        if not words:
+            log.warning("whisper output rejected for job %s (coverage %.2f)", job_id, quality(result))
 
     if not words and fallback_transcript:
         all_words = extract_words_from_transcript(fallback_transcript)
@@ -955,12 +1110,15 @@ def generate_ass_from_cut_audio(
                 source_language = detect_language(" ".join(str(w["text"]) for w in words[:80]))
 
     if words:
+        words = repair_word_timings(words)
         # Spell-fix in the spoken language, then translate to what was asked.
         words = adapt_words_to_language(words, source_language, subtitle_language, title)
 
     if not words:
         log.warning("no words available for ASS job %s", job_id)
         return None
+
+    words = repair_word_timings(words)
 
     cleaned: list[dict[str, Any]] = []
     for word in words:
@@ -1009,6 +1167,56 @@ def _timing_source_override() -> str | None:
     if source in {"transcript", "caption"}:
         return "transcript"
     return "whisper"
+
+
+def repair_word_timings(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give every word its own slice of the time it actually occupies.
+
+    Whisper's word timestamps overlap more than they look: on job 58 ``PES``
+    (6000-6480ms) and ``ANJUR`` (5520-6480ms) shared one window, and the
+    karaoke transform fired both highlights inside the same second while a
+    third word got a 20ms flash. Sorting by start would fix the timings but
+    scramble the sentence on screen, so the text order is kept and each run of
+    overlapping words instead splits the union of their windows by weight.
+
+    The result is monotonic, non-overlapping, and free of zero-length words —
+    ``build_ass_content`` and the ``\\t`` transforms rely on all three.
+    """
+    items: list[dict[str, Any]] = []
+    for word in words:
+        start = int(word.get("start_ms") or 0)
+        end = int(word.get("end_ms") or 0)
+        items.append({**word, "start_ms": start, "end_ms": max(end, start + 40)})
+
+    fixed: list[dict[str, Any]] = []
+    index = 0
+    while index < len(items):
+        cluster = [items[index]]
+        window_start = items[index]["start_ms"]
+        window_end = items[index]["end_ms"]
+        index += 1
+        while index < len(items) and items[index]["start_ms"] < window_end:
+            cluster.append(items[index])
+            window_end = max(window_end, items[index]["end_ms"])
+            index += 1
+
+        if fixed:
+            # Never start a word before the one it follows has finished.
+            window_start = max(window_start, int(fixed[-1]["end_ms"]))
+        window_end = max(window_end, window_start + 40 * len(cluster))
+
+        weights = [max(int(word["end_ms"]) - int(word["start_ms"]), 40) for word in cluster]
+        total = sum(weights)
+        cursor = float(window_start)
+        for position, (word, weight) in enumerate(zip(cluster, weights)):
+            is_last = position == len(cluster) - 1
+            share = (window_end - window_start) * weight / total
+            start = int(round(cursor))
+            end = int(round(window_end)) if is_last else int(round(cursor + share))
+            fixed.append({**word, "start_ms": start, "end_ms": max(end, start + 40)})
+            cursor += share
+
+    return fixed
 
 
 def filter_gaming_words(words: list[dict[str, Any]], _title: str | None = None) -> list[dict[str, Any]]:

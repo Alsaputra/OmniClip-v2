@@ -87,6 +87,44 @@ def has_audio_stream(path: Path) -> bool:
     return bool((result.stdout or "").strip())
 
 
+def probe_media(path: Path) -> dict[str, float]:
+    """Longest video and audio duration in a file, by stream type."""
+    result = run(
+        [
+            settings.ffprobe_bin, "-v", "error",
+            "-show_entries", "stream=codec_type,duration", "-of", "csv=p=0", str(path),
+        ],
+        timeout=120,
+    )
+    media = {"video_s": 0.0, "audio_s": 0.0}
+    for line in (result.stdout or "").strip().splitlines():
+        kind, _, raw = line.partition(",")
+        if kind not in {"video", "audio"} or not raw:
+            continue
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        key = f"{kind}_s"
+        media[key] = max(media[key], value)
+    return media
+
+
+def audio_is_truncated(path: Path) -> bool:
+    """True when a file has an audio stream that stops well before the video.
+
+    yt-dlp's section download on a long live video came back with the full
+    178 s of picture but only 110.8 s of sound, and because ``-map 0:a?``
+    tolerates a short track, the renderer happily produced a clip whose last
+    minute was silent. Sources that carry no audio at all are not the problem
+    here, so the stream has to exist before it can be called truncated.
+    """
+    if not path.is_file() or not has_audio_stream(path):
+        return False
+    media = probe_media(path)
+    return media["video_s"] > 2 and media["audio_s"] < media["video_s"] - 2
+
+
 def _ffmpeg() -> list[str]:
     return [settings.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
 
@@ -225,47 +263,141 @@ def compress_to_fit(input_path: Path, max_bytes: int, duration: float) -> Path |
     return output if output.is_file() and output.stat().st_size > 0 else None
 
 
+FORMATS = ["bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+           "bestvideo+bestaudio/best"]
+
+# A sectioned download of this live VOD hands back the whole picture but only
+# about 100 s of sound: a 186 s window arrived with 95.7 s of audio, a 150 s
+# window with 103.8 s, while 60 s and 90 s windows were exact. Section down to
+# 60 s and join the pieces, which keeps both streams line for line.
+CHUNK_SECONDS = 60.0
+
+
+def _section_windows(start: float, end: float, chunk: float = CHUNK_SECONDS) -> list[tuple[float, float]]:
+    """Split the requested window into section downloads that stay intact."""
+    windows: list[tuple[float, float]] = []
+    cursor = start
+    while cursor < end - 0.05:
+        stop = min(end, cursor + chunk)
+        windows.append((round(cursor, 3), round(stop, 3)))
+        cursor = stop
+    return windows or [(round(start, 3), round(end, 3))]
+
+
+def _download_section(base: list[str], source: str, target: Path,
+                      start: float, end: float) -> str:
+    """Download one window in a single yt-dlp call. Empty string means success.
+
+    The WARP proxy on this host answers 502 on roughly two of five tries and
+    yt-dlp gives up instead of restarting, so the retry lives out here.
+    """
+    label = f"{start:.3f}-{end:.3f}"
+    worst = ""
+    for attempt in range(1, settings.ytdlp_download_attempts + 1):
+        for fmt in FORMATS:
+            target.unlink(missing_ok=True)
+            result = run(
+                [*base, "-f", fmt, "-o", str(target), "--download-sections", f"*{label}", source],
+                timeout=1200,
+                env=ffmpeg_proxy_env(),
+            )
+            if result.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+                if not audio_is_truncated(target):
+                    return ""
+                # Accepting a half-silent window is how job 58 ended up with a
+                # minute of silent picture, so retry instead.
+                worst = "section download returned truncated audio"
+                log.warning("section %s came back with truncated audio (try %s)", label, attempt)
+                continue
+            worst = (result.stderr or result.stdout or worst or "yt-dlp download failed")[-500:]
+            log.warning("section %s attempt %s failed: %s", label, attempt,
+                        worst.strip().splitlines()[-1] if worst.strip() else "?")
+    return worst or "yt-dlp download failed"
+
+
+def _concat_media(parts: list[Path], target: Path) -> bool:
+    """Join section downloads losslessly, in order, then drop the pieces."""
+    listing = target.with_name(f"{target.stem}_concat.txt")
+    try:
+        listing.write_text("".join(f"file '{part}'\n" for part in parts), encoding="utf-8")
+        result = run(
+            [settings.ffmpeg_bin, "-y", "-v", "error", "-f", "concat", "-safe", "0",
+             "-i", str(listing), "-c", "copy", str(target)],
+            timeout=1800,
+        )
+        if result.returncode != 0:
+            log.warning("joining the source sections failed: %s", (result.stderr or "")[-400:])
+        return target.is_file() and target.stat().st_size > 0
+    finally:
+        listing.unlink(missing_ok=True)
+        for part in parts:
+            part.unlink(missing_ok=True)
+
+
 def _fetch_source(source: str, raw_path: Path, fast_seek: float,
                   buffer_end: float) -> tuple[Path | None, bool]:
-    """Download the clip window, retrying the whole attempt when the proxy flips.
+    """Download the clip window in intact sections; fall back to a full download.
 
-    The WARP proxy on this host answers 502 on roughly two of five tries, and
-    yt-dlp gives up instead of restarting, so the retry has to live out here.
-    Returns the input file and whether a full download (no section seek) was used.
+    Returns the input file and whether the whole video was downloaded (in which
+    case the caller seeks with the absolute clip start instead of the section
+    offset).
     """
     ffmpeg_location = str(Path(settings.ffmpeg_bin).parent) if "/" in settings.ffmpeg_bin else "ffmpeg"
-    section = f"*{fast_seek}-{buffer_end}"
     base = [settings.ytdlp_bin, *ytdlp_proxy_args(), "--remote-components", "ejs:github",
             "--force-ipv4", "--retries", "3", "--socket-timeout", "20",
             "--ffmpeg-location", ffmpeg_location, "--force-overwrites"]
-    formats = ["bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
-               "bestvideo+bestaudio/best"]
-    schedule = [(fmt, False) for _ in range(settings.ytdlp_download_attempts) for fmt in formats]
-    worst = ""
+    windows = _section_windows(fast_seek, buffer_end)
+    parts = [raw_path] if len(windows) == 1 else [
+        raw_path.with_name(f"{raw_path.stem}_part{index}{raw_path.suffix}")
+        for index in range(len(windows))
+    ]
+    failure = ""
 
-    for index, (fmt, full) in enumerate(schedule, start=1):
-        raw_path.unlink(missing_ok=True)
-        cmd = [*base, "-f", fmt, "-o", str(raw_path)]
-        if not full:
-            cmd += ["--download-sections", section]
-        cmd.append(source)
-        result = run(cmd, timeout=1200, env=ffmpeg_proxy_env())
-        if result.returncode == 0 and raw_path.is_file() and raw_path.stat().st_size > 0:
-            log.info("source fetched on attempt %s with %s", index, fmt)
-            return raw_path, full
-        worst = (result.stderr or result.stdout or worst or "yt-dlp download failed")[-500:]
-        log.warning("source fetch attempt %s failed: %s", index,
-                    worst.strip().splitlines()[-1] if worst.strip() else "?")
+    for part, (start, end) in zip(parts, windows):
+        failure = _download_section(base, source, part, start, end)
+        if failure:
+            break
+    else:
+        if len(parts) == 1:
+            log.info("source fetched as one section (%.0fs)", windows[0][1] - windows[0][0])
+            return raw_path, False
+        if _concat_media(parts, raw_path):
+            log.info("source fetched as %s sections", len(parts))
+            return raw_path, False
+        failure = "could not join the downloaded sections"
+
+    for part in parts:
+        part.unlink(missing_ok=True)
+    log.warning("section download failed (%s), trying one full download",
+                failure.strip().splitlines()[-1] if failure.strip() else "?")
 
     # Last resort: one plain download without the section seek, cut later.
     raw_path.unlink(missing_ok=True)
-    cmd = [*base, "-f", formats[0], "-o", str(raw_path), source]
+    cmd = [*base, "-f", FORMATS[0], "-o", str(raw_path), source]
     result = run(cmd, timeout=1800, env=ffmpeg_proxy_env())
     if result.returncode == 0 and raw_path.is_file() and raw_path.stat().st_size > 0:
+        if audio_is_truncated(raw_path):
+            raise RuntimeError("source download returned truncated audio")
         log.info("source fetched with a full download")
         return raw_path, True
-    worst = (result.stderr or result.stdout or worst or "yt-dlp download failed")[-500:]
+    worst = (result.stderr or result.stdout or failure or "yt-dlp download failed")[-500:]
     raise RuntimeError(worst)
+
+
+def _local_source(source: str) -> Path | None:
+    """A path on disk, or None when the job points at a URL.
+
+    ``Path("https://...").is_file()`` reaches into the working directory (and
+    raises when that directory is not readable), so anything with a scheme is
+    left to yt-dlp.
+    """
+    if not source or "://" in source:
+        return None
+    try:
+        path = Path(source)
+        return path if path.is_file() else None
+    except OSError:
+        return None
 
 
 def render_clip(job_id: int, chat_id: str | None = None) -> dict[str, Any] | None:
@@ -320,8 +452,9 @@ def render_clip(job_id: int, chat_id: str | None = None) -> dict[str, Any] | Non
 
     try:
         source = job.get("video_url") or ""
-        if source and Path(source).is_file():
-            input_path = Path(source)
+        local_source = _local_source(source)
+        if local_source:
+            input_path = local_source
             accurate_offset = clip_start
         else:
             input_path, full_download = _fetch_source(source, raw_path, fast_seek, buffer_end)
@@ -345,6 +478,17 @@ def render_clip(job_id: int, chat_id: str | None = None) -> dict[str, Any] | Non
         result = run(stage1, timeout=1800)
         if result.returncode != 0:
             raise RuntimeError((result.stderr or "ffmpeg stage 1 failed")[-500:])
+        # A window that asked for N seconds must not come back with half the
+        # audio. Job 58 rendered 178s of video backed by 110.8s of sound, so the
+        # last minute of captions had nothing to line up with; nine clips in
+        # data/clips carry the same defect. Failing loudly here beats shipping a
+        # clip whose subtitles drift by 60 seconds.
+        if audio_is_truncated(cut_path):
+            media = probe_media(cut_path)
+            raise RuntimeError(
+                f"render audio is {media['audio_s']:.1f}s but video is {media['video_s']:.1f}s "
+                f"(job {job_id}, window {duration:.1f}s)"
+            )
 
         if keep_ranges:
             audio_ok = has_audio_stream(cut_path)
