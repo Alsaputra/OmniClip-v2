@@ -1013,6 +1013,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 # y=1180..1360: inside the blur band under the footage, clear of the picture.
 CAPTION_MARGIN_V = 560
 
+# The gaming layout stacks the streamer camera on top (y=0..1000) and the
+# gameplay below (y=1000..1920). Like the reference reel, captions sit in the
+# camera band right above the seam: a 920 margin puts the bottom of the caption
+# block on the seam (1920-920=1000), so a two-line block grows upward inside
+# the camera band instead of covering the gameplay.
+GAMING_CAPTION_MARGIN_V = 920
+
 
 def build_ass_content(lines: list[dict[str, Any]], font_name: str, title: str | None,
                       duration_sec: float | None, caption_margin_v: int = 430) -> str:
@@ -1189,7 +1196,10 @@ def generate_ass_from_cut_audio(
     font_name = resolve_caption_font(resolve_font_name(), cleaned)
     content = build_ass_content(
         lines, font_name, title, duration_sec,
-        caption_margin_v=CAPTION_MARGIN_V if (content_type or "").lower() == "vlog" else 430,
+        caption_margin_v={
+            "vlog": CAPTION_MARGIN_V,
+            "gaming": GAMING_CAPTION_MARGIN_V,
+        }.get((content_type or "").lower(), 430),
     )
 
     SUBTITLE_DIR.mkdir(parents=True, exist_ok=True)

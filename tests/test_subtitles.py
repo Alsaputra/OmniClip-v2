@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from omniclip.subtitles import (
     CAPTION_MARGIN_V,
+    GAMING_CAPTION_MARGIN_V,
     build_ass_content,
     cue_text_to_words,
     extract_words_from_transcript,
@@ -88,6 +89,16 @@ def test_vlog_captions_sit_under_the_footage() -> None:
     assert len(fields) == 23, fields
     assert fields[19:] == ["110", "110", str(CAPTION_MARGIN_V), "1"], fields[19:]
     assert fields[18] == "2", fields[18]
+    # Gaming keeps the same style but parks the caption on the seam between
+    # the camera band (top 1000 px) and the gameplay band below it.
+    gaming = build_ass_content(lines, "DejaVu Sans", "Judul", 3.0,
+                               caption_margin_v=GAMING_CAPTION_MARGIN_V)
+    gstyle = next(line for line in gaming.splitlines() if line.startswith("Style: Default"))
+    gfields = gstyle.split(",")
+    assert gfields[19:] == ["110", "110", str(GAMING_CAPTION_MARGIN_V), "1"], gfields[19:]
+    assert gfields[18] == "2", gfields[18]
+    assert gfields[2:10] == fields[2:10], "gaming must keep the vlog caption style"
+    assert GAMING_CAPTION_MARGIN_V == 920
     # A one-word cue often claims six seconds while the next cue already holds
     # the following sentence; the word must not be stretched over the whole cue.
     words = cue_text_to_words({"text": "man.", "start_ms": 1000, "end_ms": 7400})

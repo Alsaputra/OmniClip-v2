@@ -26,18 +26,21 @@ def build_filter_complex(content_type: str, ass_path: str | None, aspect_ratio: 
     if aspect_ratio == "9:16":
         kind = (content_type or "podcast").lower()
         if kind == "gaming":
-            # Gameplay on top shows the full frame at its own 16:9 ratio (no
-            # crop, so the streamer's facecam inside the game stays visible),
-            # anchored to the bottom edge so it sits flush on the facecam panel
-            # below. The facecam is taller than before (920 vs 800); the blur
-            # only fills the leftover band above the gameplay.
+            # Two stacked bands in the order of the reference reel: the
+            # streamer camera on top (1000 px, 52%) and the gameplay below it
+            # (920 px, 48%). The camera is cropped out of the bottom-right of
+            # the source and fills the top band. The gameplay keeps its whole
+            # 16:9 frame (no crop, so HUD and in-game facecam stay visible)
+            # over a blurred fill of the same band. Captions sit right above
+            # the seam (GAMING_CAPTION_MARGIN_V in subtitles.py).
             base = (
-                "[0:v]scale=1080:1000:force_original_aspect_ratio=increase,"
-                "crop=1080:1000,boxblur=40:2,eq=brightness=-0.12[topbg];"
-                "[0:v]scale=1080:1000:force_original_aspect_ratio=decrease[topfg];"
-                "[topbg][topfg]overlay=(W-w)/2:H-h[top];"
-                "[0:v]crop=iw*0.24:ih*0.34:iw*0.76:ih*0.66,scale=1080:920:"
-                f"force_original_aspect_ratio=increase,crop=1080:920[bot];[top][bot]vstack=inputs=2,setsar=1{out_label}"
+                "[0:v]crop=iw*0.24:ih*0.34:iw*0.76:ih*0.66,scale=1080:1000:"
+                "force_original_aspect_ratio=increase,crop=1080:1000[top];"
+                "[0:v]scale=1080:920:force_original_aspect_ratio=increase,"
+                "crop=1080:920,boxblur=40:2,eq=brightness=-0.12[botbg];"
+                "[0:v]scale=1080:920:force_original_aspect_ratio=decrease[botfg];"
+                "[botbg][botfg]overlay=(W-w)/2:(H-h)/2[bot];"
+                f"[top][bot]vstack=inputs=2,setsar=1{out_label}"
             )
         elif kind == "vlog":
             # Full-size video with blurred fill above and below. Captions sit in
