@@ -126,6 +126,91 @@ def test_sparse_whisper_falls_back_to_the_youtube_transcript(monkeypatch, tmp_pa
     assert "MENINGGAL" not in content.upper()
 
 
+def test_sparse_whisper_is_rescued_by_chunked_transcription(monkeypatch, tmp_path):
+    """Job 76: one pass stopped hearing speech after a pause; 20 s chunks heard it."""
+    sparse = [
+        {"text": "sengaja", "start_ms": 0, "end_ms": 300},
+        {"text": "guys", "start_ms": 300, "end_ms": 700},
+        {"text": "Clip", "start_ms": 30000, "end_ms": 30400},
+        {"text": "Dash", "start_ms": 60000, "end_ms": 60400},
+    ]
+    chunk_calls: list[dict] = []
+    offsets = iter([0, 0])
+
+    def fake_chunks(audio_path, api_key, language=None, duration_ms=0):
+        chunk_calls.append({"language": language, "duration_ms": duration_ms})
+        start = next(offsets)
+        return {
+            "words": [
+                {"text": f"kata{i}",
+                 "start_ms": start + i * 500, "end_ms": start + i * 500 + 400}
+                for i in range(40)
+            ],
+            "language": "Indonesian",
+        }
+
+    monkeypatch.setattr(subtitles, "settings", _with_settings(
+        groq_api_key="gsk-test", subtitle_source_language="", subtitle_translate=False,
+        subtitle_ariaseta_editor=False))
+    monkeypatch.setattr(subtitles, "transcribe_with_groq", lambda *a, **k: {"words": sparse, "language": "Indonesian"})
+    monkeypatch.setattr(subtitles, "transcribe_in_chunks", fake_chunks)
+    audio = tmp_path / "cut.mp3"
+    audio.write_bytes(b"fake-mp3")
+
+    # Use a fallback transcript that must NOT win once chunks are usable.
+    transcript = [{"text": "salah", "start_ms": i * 1000, "end_ms": i * 1000 + 900} for i in range(20)]
+    ass_path = subtitles.generate_ass_from_cut_audio(
+        audio, 76, transcript, 0, 20000, duration_sec=20.0, subtitle_language="id")
+    content = open(ass_path, encoding="utf-8").read().upper()
+    assert "KATA0" in content
+    assert "SALAH" not in content
+    assert "CLIP" not in content
+    assert chunk_calls[0]["language"] is None
+
+
+def test_transcribe_in_chunks_joins_windows_with_offsets(monkeypatch, tmp_path):
+    """Each window is shifted by its start, prompted by the previous one, and loops are dropped."""
+    audio = tmp_path / "cut.mp3"
+    audio.write_bytes(b"fake-mp3")
+    def fake_mkdtemp(prefix=None, dir=None):
+        path = tmp_path / "scratch"
+        path.mkdir(exist_ok=True)
+        return str(path)
+
+    monkeypatch.setattr(subtitles.tempfile, "mkdtemp", fake_mkdtemp)
+
+    def fake_run(cmd, timeout=600, cwd=None, env=None):
+        __import__("pathlib").Path(cmd[-1]).write_bytes(b"chunk")
+        class R:
+            returncode = 0
+            stderr = ""
+        return R()
+
+    monkeypatch.setattr(subtitles, "run", fake_run)
+    seen: list[dict] = []
+
+    def fake_transcribe(path, api_key, language=None, prompt_hint=None):
+        seen.append({"path": str(path), "hint": prompt_hint})
+        index = len(seen) - 1
+        if index == 2:
+            # a looped hallucination must be dropped, not merged
+            return {"words": [{"text": "KAMU", "start_ms": 0, "end_ms": 300}] * 10, "language": "Indonesian"}
+        return {
+            "words": [
+                {"text": "sengaja" if index == 0 else "konten", "start_ms": 100, "end_ms": 500},
+            ],
+            "language": "Indonesian",
+        }
+
+    monkeypatch.setattr(subtitles, "transcribe_with_groq", fake_transcribe)
+    monkeypatch.setattr(subtitles, "is_hallucinated_transcription", lambda words: len(words) > 3)
+    result = subtitles.transcribe_in_chunks(audio, "gsk-test", None, duration_ms=50000)
+    # third window (40 s) was a loop and is dropped; first two keep their offsets
+    assert [w["start_ms"] for w in result["words"]] == [100, 20100]
+    assert seen[1]["hint"] == "sengaja"
+    assert seen[2]["hint"] == "konten"
+
+
 def test_language_names_compare_equal_to_codes():
     assert subtitles.language_code("Indonesian") == "id"
     assert subtitles.language_code("chinese") == "zh"

@@ -9,6 +9,7 @@ import logging
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -499,6 +500,84 @@ def transcribe_with_groq(audio_path: str | Path, api_key: str, language: str | N
         end_ms = int(round(float(end) * 1000))
         words.append({"text": text, "start_ms": start_ms, "end_ms": max(end_ms, start_ms + 40)})
     return {"words": words, "language": payload.get("language")}
+
+
+# Whisper processes audio in 30-second windows and, on a long clip with a
+# silent stretch, sometimes stops hearing speech after the gap: job 76 (87 s)
+# came back as 51 words with "Clip Dash ini adalah kekuasaan yang terbaik"
+# hallucinated at 30 s and 60 s while the voice kept talking. The same audio
+# cut into 20 s pieces transcribed correctly, so a rejected full-clip result
+# is retried piece by piece.
+TRANSCRIBE_CHUNK_SECONDS = 20.0
+
+
+def _probe_duration_ms(audio_path: str | Path) -> int:
+    """Read the audio length from ffmpeg's banner; 0 when it cannot be read."""
+    try:
+        result = run([settings.ffmpeg_bin, "-hide_banner", "-nostdin", "-i", str(audio_path)], timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", result.stderr or "")
+    if not match:
+        return 0
+    hours, minutes, seconds = match.groups()
+    return int(round((int(hours) * 3600 + int(minutes) * 60 + float(seconds)) * 1000))
+
+
+def transcribe_in_chunks(audio_path: str | Path, api_key: str, language: str | None = None,
+                         duration_ms: int = 0) -> dict[str, Any]:
+    """Transcribe short consecutive windows and join them on one timeline.
+
+    Each window carries the previous window's text as a prompt, which is what
+    stopped Whisper from answering "Terima kasih telah menonton" for the
+    piece that started in a pause. Windows that still come back as a loop are
+    dropped instead of being merged into the captions.
+    """
+    path = Path(audio_path)
+    total_ms = duration_ms or _probe_duration_ms(path)
+    chunk_ms = int(TRANSCRIBE_CHUNK_SECONDS * 1000)
+    if not path.is_file() or total_ms < chunk_ms:
+        return {"words": [], "language": None}
+
+    scratch = Path(tempfile.mkdtemp(prefix="transcribe-", dir=str(TEMP_DIR)))
+    words: list[dict[str, Any]] = []
+    detected: str | None = None
+    prompt_hint: str | None = None
+    try:
+        offset_ms = 0
+        while offset_ms < total_ms:
+            length_ms = min(chunk_ms, total_ms - offset_ms)
+            piece = scratch / f"chunk_{offset_ms // chunk_ms:03d}.mp3"
+            cmd = [
+                settings.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-ss", f"{offset_ms / 1000:.3f}", "-t", f"{length_ms / 1000:.3f}",
+                "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(piece),
+            ]
+            try:
+                result = run(cmd, timeout=120)
+            except (OSError, subprocess.SubprocessError) as exc:
+                log.warning("chunk split failed at %dms: %s", offset_ms, exc)
+                result = None
+            if result is None or result.returncode != 0 or not piece.is_file():
+                log.warning("chunk split failed at %dms (%s)", offset_ms,
+                            (getattr(result, "stderr", "") or "")[-200:])
+                offset_ms += chunk_ms
+                continue
+            piece_result = transcribe_with_groq(piece, api_key, language, prompt_hint=prompt_hint)
+            piece_words = piece_result.get("words") or []
+            if piece_words and not is_hallucinated_transcription(piece_words):
+                for word in piece_words:
+                    words.append({
+                        **word,
+                        "start_ms": int(word["start_ms"]) + offset_ms,
+                        "end_ms": int(word["end_ms"]) + offset_ms,
+                    })
+                prompt_hint = " ".join(str(word["text"]) for word in piece_words)[-200:]
+                detected = detected or piece_result.get("language")
+            offset_ms += chunk_ms
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return {"words": words, "language": detected}
 
 
 # ------------------------------------------------------------- ai subtitle edit
@@ -1116,6 +1195,17 @@ def generate_ass_from_cut_audio(
         # translated later. Sending the subtitle language here made Whisper
         # translate, and translated prose cannot carry word timings.
         result = transcribe(requested_language)
+        if result["words"] and not usable(result):
+            # A long clip with a pause can make Whisper "stop listening" after
+            # the gap while still returning a few confident words. Re-cut the
+            # audio into short windows before falling back to the transcript.
+            chunked = transcribe_in_chunks(audio_path, settings.groq_api_key, requested_language, clip_duration_ms)
+            if usable(chunked) and quality(chunked) > quality(result):
+                log.info(
+                    "whisper output for job %s looked incomplete (coverage %.2f); rescued with %ds chunks",
+                    job_id, quality(result), int(TRANSCRIBE_CHUNK_SECONDS),
+                )
+                result = chunked
         # Left on auto-detect, Whisper sometimes loops one phrase or silently
         # drops most of a noisy clip and invents timings that drift from the
         # audio. When that is caught, the clip's own caption language is a safe
