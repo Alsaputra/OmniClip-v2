@@ -67,13 +67,13 @@ def test_group_words_and_ass_output(tmp_path) -> None:
     assert 1 <= len(lines) <= 9
     ass = build_ass_content(lines, "DejaVu Sans", "Judul Klip", 30.0)
     assert "[Script Info]" in ass
-    # Judul hanya tampil 5 detik pertama, bukan sepanjang klip.
+    # Judul hanya tampil 3 detik pertama, bukan sepanjang klip.
     title_line = next(line for line in ass.splitlines() if line.startswith("Dialogue: 1,"))
-    assert title_line.startswith("Dialogue: 1,0:00:00.00,0:00:05.00,"), title_line
-    # Klip lebih pendek dari 5 detik: judul ikut sepanjang klip.
-    short = build_ass_content(lines, "DejaVu Sans", "Judul Klip", 3.0)
+    assert title_line.startswith("Dialogue: 1,0:00:00.00,0:00:03.00,"), title_line
+    # Klip lebih pendek dari 3 detik: judul ikut sepanjang klip.
+    short = build_ass_content(lines, "DejaVu Sans", "Judul Klip", 2.0)
     short_title = next(line for line in short.splitlines() if line.startswith("Dialogue: 1,"))
-    assert short_title.startswith("Dialogue: 1,0:00:00.00,0:00:03.00,"), short_title
+    assert short_title.startswith("Dialogue: 1,0:00:00.00,0:00:02.00,"), short_title
     # Judul pakai kotak oranye (BorderStyle 3) dengan teks hitam.
     assert "Style: Title,DejaVu Sans,64,&H00000000,&H0000D7FF,&H0000A5FF," in ass
     assert ",3,16,0,8," in ass

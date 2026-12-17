@@ -1100,9 +1100,9 @@ CAPTION_MARGIN_V = 560
 # the blur and clear of the gameplay picture.
 GAMING_CAPTION_MARGIN_V = 780
 
-# The title banner only stays for the opening hook: the first 5 seconds of the
+# The title banner only stays for the opening hook: the first 3 seconds of the
 # clip, capped by the clip length so a very short clip still shows it whole.
-TITLE_VISIBLE_SECONDS = 5.0
+TITLE_VISIBLE_SECONDS = 3.0
 
 
 def build_ass_content(lines: list[dict[str, Any]], font_name: str, title: str | None,
