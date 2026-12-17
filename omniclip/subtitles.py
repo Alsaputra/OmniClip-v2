@@ -1093,11 +1093,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 CAPTION_MARGIN_V = 560
 
 # The gaming layout stacks the streamer camera on top (y=0..1000) and the
-# gameplay below (y=1000..1920). Like the reference reel, captions sit in the
-# camera band right above the seam: a 920 margin puts the bottom of the caption
-# block on the seam (1920-920=1000), so a two-line block grows upward inside
-# the camera band instead of covering the gameplay.
-GAMING_CAPTION_MARGIN_V = 920
+# gameplay band below (y=1000..1920). The gameplay picture is 16:9 contained
+# in that band (1080x608), so it starts at y=1157 and the strip y=1000..1157
+# is the blurred fill. The captions sit down in that strip: a 780 margin puts
+# a two-line block at y=996..1137 and a one-line block at y=1074..1137, inside
+# the blur and clear of the gameplay picture.
+GAMING_CAPTION_MARGIN_V = 780
+
+# The title banner only stays for the opening hook: the first 5 seconds of the
+# clip, capped by the clip length so a very short clip still shows it whole.
+TITLE_VISIBLE_SECONDS = 5.0
 
 
 def build_ass_content(lines: list[dict[str, Any]], font_name: str, title: str | None,
@@ -1113,8 +1118,9 @@ def build_ass_content(lines: list[dict[str, Any]], font_name: str, title: str | 
     )
     out = [header]
     if title and duration_sec and duration_sec > 0:
+        title_end_ms = min(int(TITLE_VISIBLE_SECONDS * 1000), int(duration_sec * 1000))
         out.append(
-            f"Dialogue: 1,{milliseconds_to_ass_time(0)},{milliseconds_to_ass_time(int(duration_sec * 1000))},"
+            f"Dialogue: 1,{milliseconds_to_ass_time(0)},{milliseconds_to_ass_time(title_end_ms)},"
             f"Title,,0,0,0,,{_ass_escape(title)}"
         )
     separator = "" if cjk else " "

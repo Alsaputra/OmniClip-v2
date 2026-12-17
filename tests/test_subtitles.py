@@ -65,9 +65,15 @@ def test_group_words_and_ass_output(tmp_path) -> None:
     words = _words(9)
     lines = group_words_into_dialogue_lines(words)
     assert 1 <= len(lines) <= 9
-    ass = build_ass_content(lines, "DejaVu Sans", "Judul Klip", 5.0)
+    ass = build_ass_content(lines, "DejaVu Sans", "Judul Klip", 30.0)
     assert "[Script Info]" in ass
-    assert "Dialogue: 1," in ass
+    # Judul hanya tampil 5 detik pertama, bukan sepanjang klip.
+    title_line = next(line for line in ass.splitlines() if line.startswith("Dialogue: 1,"))
+    assert title_line.startswith("Dialogue: 1,0:00:00.00,0:00:05.00,"), title_line
+    # Klip lebih pendek dari 5 detik: judul ikut sepanjang klip.
+    short = build_ass_content(lines, "DejaVu Sans", "Judul Klip", 3.0)
+    short_title = next(line for line in short.splitlines() if line.startswith("Dialogue: 1,"))
+    assert short_title.startswith("Dialogue: 1,0:00:00.00,0:00:03.00,"), short_title
     # Judul pakai kotak oranye (BorderStyle 3) dengan teks hitam.
     assert "Style: Title,DejaVu Sans,64,&H00000000,&H0000D7FF,&H0000A5FF," in ass
     assert ",3,16,0,8," in ass
@@ -89,8 +95,9 @@ def test_vlog_captions_sit_under_the_footage() -> None:
     assert len(fields) == 23, fields
     assert fields[19:] == ["110", "110", str(CAPTION_MARGIN_V), "1"], fields[19:]
     assert fields[18] == "2", fields[18]
-    # Gaming keeps the same style but parks the caption on the seam between
-    # the camera band (top 1000 px) and the gameplay band below it.
+    # Gaming keeps the same style but lowers the caption into the blurred
+    # strip between the camera band (ends at y=1000) and the 16:9 gameplay
+    # picture (starts at y=1156).
     gaming = build_ass_content(lines, "DejaVu Sans", "Judul", 3.0,
                                caption_margin_v=GAMING_CAPTION_MARGIN_V)
     gstyle = next(line for line in gaming.splitlines() if line.startswith("Style: Default"))
@@ -98,7 +105,7 @@ def test_vlog_captions_sit_under_the_footage() -> None:
     assert gfields[19:] == ["110", "110", str(GAMING_CAPTION_MARGIN_V), "1"], gfields[19:]
     assert gfields[18] == "2", gfields[18]
     assert gfields[2:10] == fields[2:10], "gaming must keep the vlog caption style"
-    assert GAMING_CAPTION_MARGIN_V == 920
+    assert GAMING_CAPTION_MARGIN_V == 780
     # A one-word cue often claims six seconds while the next cue already holds
     # the following sentence; the word must not be stretched over the whole cue.
     words = cue_text_to_words({"text": "man.", "start_ms": 1000, "end_ms": 7400})

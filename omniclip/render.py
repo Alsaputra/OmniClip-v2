@@ -31,8 +31,9 @@ def build_filter_complex(content_type: str, ass_path: str | None, aspect_ratio: 
             # (920 px, 48%). The camera is cropped out of the bottom-right of
             # the source and fills the top band. The gameplay keeps its whole
             # 16:9 frame (no crop, so HUD and in-game facecam stay visible)
-            # over a blurred fill of the same band. Captions sit right above
-            # the seam (GAMING_CAPTION_MARGIN_V in subtitles.py).
+            # over a blurred fill of the same band. Captions sit in the blurred
+            # strip above the gameplay picture (GAMING_CAPTION_MARGIN_V in
+            # subtitles.py).
             base = (
                 "[0:v]crop=iw*0.24:ih*0.34:iw*0.76:ih*0.66,scale=1080:1000:"
                 "force_original_aspect_ratio=increase,crop=1080:1000[top];"
