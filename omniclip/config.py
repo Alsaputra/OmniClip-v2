@@ -165,7 +165,7 @@ class Settings:
     xxnx_model: str = field(default_factory=lambda: env("XXNXROUTER_MODEL", "fp/deepseek-v4.1-flash"))
     ninerouter_key: str = field(default_factory=lambda: env("NINEROUTER_API_KEY"))
     ninerouter_base_url: str = field(
-        default_factory=lambda: env("NINEROUTER_BASE_URL", "http://127.0.0.1:20128/v1")
+        default_factory=lambda: env("NINEROUTER_BASE_URL", "http://100.95.29.35:20128/v1")
     )
     ninerouter_model: str = field(
         default_factory=lambda: env("NINEROUTER_MODEL", "xn-rt/fp/deepseek-v4.1-flash")

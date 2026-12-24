@@ -3,7 +3,7 @@
 # Run from the repo's python/ directory: bash deploy/deploy.sh
 set -euo pipefail
 
-HOST="${OMNICLIP_HOST:-ubuntu@YOUR_VPS_IP}"
+HOST="${OMNICLIP_HOST:-ubuntu@43.173.53.207}"
 KEY="${OMNICLIP_KEY:-$HOME/.ssh/omniclip_vps}"
 TARGET="/opt/omniclip"
 SSH=(ssh -i "$KEY" -o StrictHostKeyChecking=accept-new "$HOST")

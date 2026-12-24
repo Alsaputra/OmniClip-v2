@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from omniclip.config import settings  # noqa: E402
 
-BASE = settings.app_url.rstrip("/")
+BASE = "https://niaga-omniclip.43.173.53.207.sslip.io"
 CHAT = int((settings.telegram.allowed_chat_ids or "0").split(",")[0])
 
 update = {

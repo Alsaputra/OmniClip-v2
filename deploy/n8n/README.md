@@ -1,7 +1,7 @@
 # n8n (OmniClip Telegram Router)
 
-n8n 2.x, native npm install, listening on `127.0.0.1:5678`, dan dipublish lewat
-Caddy (lihat `deploy/Caddyfile`).
+n8n 2.50.9, native npm install, listening on `127.0.0.1:5678`, exposed by Caddy at
+`https://n8n.43.173.53.207.sslip.io`.
 
 ## Kenapa n8n
 
@@ -44,8 +44,8 @@ Login editor: `admin@omniclip.local`, password di `/opt/n8n/.admin-password`
 
 | URL | Isi |
 | --- | --- |
-| `https://n8n.example.com/` | Editor workflow |
-| `https://n8n.example.com/webhook/*` | Ditutup Caddy, balas 404 |
+| `https://n8n.43.173.53.207.sslip.io/` | Editor workflow |
+| `https://n8n.43.173.53.207.sslip.io/webhook/*` | Ditutup Caddy, balas 404 |
 
 Path webhook hanya dipakai lewat loopback (`http://127.0.0.1:5678`). Caddy
 menolak `/webhook/*`, `/webhook-test/*`, `/webhook-waiting/*` dari internet supaya
@@ -56,7 +56,7 @@ orang luar tidak bisa memicu render atau pesan Telegram.
 | Uji | Hasil |
 | --- | --- |
 | `/healthz` lokal 5678 | 200 |
-| Editor lewat HTTPS | 200, cert valid dari Let's Encrypt |
+| Editor lewat HTTPS | 200, cert `CN=n8n.43.173.53.207.sslip.io` sampai 13 Mar 2027 |
 | Webhook dari internet | 404 (tertutup) |
 | Webhook dari loopback | 200 |
 | `trend gaming` dari chat asli | Python `handled:false`, eksekusi n8n `success`, `Hunt Trends` 200 |

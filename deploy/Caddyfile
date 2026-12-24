@@ -1,8 +1,4 @@
-# Ganti "omniclip.example.com" dengan domain Anda (atau pakai nama sslip.io,
-# misalnya omniclip.203.0.113.10.sslip.io, kalau belum punya domain).
-# Caddy mengambil sertifikat Let's Encrypt otomatis.
-
-omniclip.example.com {
+niaga-omniclip.43.173.53.207.sslip.io {
 	encode zstd gzip
 
 	handle /health {
@@ -18,8 +14,7 @@ omniclip.example.com {
 	}
 }
 
-# Opsional: editor n8n. Hapus blok ini kalau tidak memakai n8n.
-n8n.example.com {
+n8n.43.173.53.207.sslip.io {
 	encode zstd gzip
 
 	# The forward bridge calls n8n over loopback, so the webhook paths never need
